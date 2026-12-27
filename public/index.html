@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VatWatch</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='%23d4ae6a' d='M2 3h12v3H2zM4 7h8v2H4zM2 11h12v3H2z'/></svg>">
+<style>
+:root{--bg:#24211d;--panel:#2f2c28;--line:#47423a;--ink:#e9e4d6;--dim:#b0a690;--amber:#d4ae6a;--good:#a3b07a;--bad:#e08e7c}
+@media(prefers-color-scheme:light){:root{--bg:#e5e0d2;--panel:#f1ede2;--line:#c6beaa;--ink:#2f2c28;--dim:#665f51;--amber:#7a5716;--good:#4d5b2b;--bad:#8c3a30}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:20px;display:grid;gap:18px;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr)}
+header{grid-column:1/-1;display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 10px}
+.dim{color:var(--dim);font-size:14px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;min-width:0}
+#cam{position:relative;aspect-ratio:16/10;background:#15130f;border-radius:10px;overflow:hidden;display:grid;place-items:center;color:#c9c1ae;text-align:center}
+#cam img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}#cam p{padding:0 24px;margin:0 0 12px}
+.col{display:grid;gap:18px;align-content:start;min-width:0}
+#now{display:grid;grid-template-columns:44px 1fr;gap:18px}#vat{border:2px solid var(--line);border-top:0;border-radius:0 0 8px 8px;min-height:170px;display:flex;align-items:flex-end;overflow:hidden}
+#fill{width:100%;height:0;background:repeating-linear-gradient(0deg,var(--amber) 0 4px,transparent 4px 6px);transition:height .6s}
+#pct{font-size:44px;line-height:1.05;font-weight:650;font-variant-numeric:tabular-nums}#file{overflow-wrap:anywhere;margin:2px 0 8px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:0}dt{color:var(--dim)}dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+button,.btn{font:inherit;color:var(--ink);background:transparent;border:1px solid var(--line);border-radius:7px;min-height:40px;padding:6px 14px;cursor:pointer}
+button:hover{border-color:var(--dim)}button:disabled{opacity:.45;cursor:default}button.main{background:var(--amber);border-color:var(--amber);color:var(--bg);font-weight:600}button.stop{color:var(--bad);border-color:var(--bad)}
+:focus-visible{outline:2px solid var(--amber);outline-offset:2px}#cam button{color:#e9e4d6;border-color:#6b6353}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}ul{list-style:none;margin:0;padding:0}li{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}li:first-child{border:0}li>span:first-of-type{flex:1;min-width:0;overflow-wrap:anywhere}
+li img{width:48px;height:48px;object-fit:contain;background:#15130f;border-radius:5px}#drop{border:2px dashed var(--line);border-radius:9px;padding:16px;text-align:center;margin-bottom:10px}#drop.over{border-color:var(--amber)}
+progress{width:100%;height:10px;accent-color:var(--amber)}#msg{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:8px;max-width:90vw}
+[hidden]{display:none!important}dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:12px;max-width:420px;padding:22px}dialog::backdrop{background:#000a}
+@media(max-width:820px){main{grid-template-columns:minmax(0,1fr);padding:12px}.col{display:contents}.col>*{order:3}#cam,#camrow{order:1}#status{order:2}header{order:0}}@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body><main>
+<header><h1 id="name">Printer</h1><span id="state">Connecting…</span><span class="dim" id="fw"></span></header>
+<div class="col">
+ <div id="cam"><div><p id="camwhy">Camera is off</p><button id="camon">Start camera</button></div><img id="live" alt="Live view of the printer" hidden></div>
+ <div id="camrow" hidden><button id="camoff">Stop camera</button></div>
+ <section class="panel"><h2>Files on the printer</h2>
+  <div id="drop"><div id="upidle">Drop a .goo or .ctb file here, or <button id="pick">Choose file</button><input id="fileinput" type="file" accept=".goo,.ctb" hidden></div><div id="upbusy" hidden><span id="uptext"></span><progress id="upbar" max="100"></progress></div></div>
+  <ul id="files"><li class="dim">Loading…</li></ul></section>
+</div>
+<div class="col">
+ <section class="panel" id="status"><div id="now"><div id="vat" aria-hidden="true"><div id="fill"></div></div><div><div id="pct">–</div><div id="file"></div><dl id="facts"></dl></div></div>
+  <div class="row"><button id="pause">Pause</button><button id="resume" hidden>Resume</button><button id="stop" class="stop">Stop print</button></div></section>
+ <section class="panel"><h2>Machine</h2><dl id="machine"></dl><div class="row"><button id="lapse"></button></div></section>
+ <section class="panel"><h2>Recent prints</h2><ul id="history"><li class="dim">Loading…</li></ul></section>
+</div></main>
+<div id="msg" role="status" hidden></div>
+<dialog id="ask"><form method="dialog"><h2 id="askt"></h2><p id="askb"></p><div class="row"><button value="no" autofocus>Cancel</button><button value="yes" class="main" id="asky"></button></div></form></dialog>
+<script>
+const $=id=>document.getElementById(id);let S={},live=false,wasOnline=null,upName='';
+const store={get(){try{return localStorage.vatwatchKey||''}catch{return''}},set(v){try{localStorage.vatwatchKey=v}catch{}}};let key=store.get();
+function say(t){$('msg').textContent=t;$('msg').hidden=false;clearTimeout(say.t);say.t=setTimeout(()=>$('msg').hidden=true,6000)}
+const dur=s=>{s=Math.round(s/60);return s>=60?`${Math.floor(s/60)} h ${s%60} min`:`${s} min`},cap=s=>s?s[0].toUpperCase()+s.slice(1):'';
+async function api(p,body,again){const r=await fetch(p,body===undefined?{}:{method:'POST',headers:{'X-VatWatch':'1','X-Api-Key':key,'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({}));
+ if(r.status===401&&!again){const k=prompt('API key for this printer');if(k){key=k;store.set(k);return api(p,body,true)}}if(!r.ok)throw Error(cap(j.error)||'Request failed');return j}
+const act=(p,b,ok)=>api(p,b).then(()=>ok&&say(ok)).catch(e=>say(e.message));
+function ask(t,b,y){$('askt').textContent=t;$('askb').textContent=b;$('asky').textContent=y;const d=$('ask');d.returnValue='no';d.showModal();return new Promise(r=>d.onclose=()=>r(d.returnValue==='yes'))}
+function facts(el,rows){el.replaceChildren(...rows.filter(r=>r[1]!=null).flatMap(([k,v])=>{const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;return[a,b]}))}
+function draw(){const s=S,busy=s.printing;$('name').textContent=s.printer;document.title=(busy?Math.floor(s.percent)+'% · ':'')+s.printer;
+ $('state').textContent=cap(s.state)+(busy&&s.phase&&s.phase!==s.state?`, ${s.phase}`:'');$('state').style.color=s.error||!s.online?'var(--bad)':busy?'var(--amber)':'var(--good)';$('fw').textContent=s.firmware?`Firmware ${s.firmware}`:'';
+ $('pct').textContent=busy||s.state==='complete'?Math.floor(s.percent)+'%':cap(s.state);$('fill').style.height=s.percent+'%';$('file').textContent=s.file||'';
+ facts($('facts'),[['Layer',s.layers?`${s.layer} of ${s.layers}`:null],['Time left',busy&&s.finishesAt?dur(s.remainingSeconds):null],['Done around',busy&&s.finishesAt?new Date(s.finishesAt).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):null],['Elapsed',s.elapsedSeconds?dur(s.elapsedSeconds):null],['Problem',s.error?cap(s.error):null]]);
+ $('pause').hidden=s.state==='paused';$('resume').hidden=s.state!=='paused';$('pause').disabled=$('stop').disabled=!busy;
+ facts($('machine'),[['UV LED',s.uvLedC==null?null:s.uvLedC+' °C'],['Chamber',s.chamberC==null?null:s.chamberC+' °C'+(s.chamberTargetC?` (target ${s.chamberTargetC})`:'')],['Release film',s.filmUses==null?null:s.filmUses.toLocaleString()+(s.filmLife?` of ${s.filmLife.toLocaleString()} uses`:' uses')]]);
+ $('lapse').textContent=s.timelapse?'Turn timelapse off':'Turn timelapse on';$('lapse').disabled=!s.online||busy;
+ $('camwhy').textContent=s.camera.ready?'Camera is off':cap(s.camera.reason);$('camon').disabled=!s.camera.ready;if(live&&!s.camera.ready)cam(false);
+ const u=s.upload,on=!!u&&!['done','failed'].includes(u.phase);if(!sending){$('upidle').hidden=on;$('upbusy').hidden=!on;if(on){$('uptext').textContent=({receiving:'Uploading',sending:`Sending to printer, ${u.percent}%`,checking:'Printer is checking the file'})[u.phase]+` · ${u.name}`;$('upbar').value=u.percent}}
+ const tag=u?u.phase+u.name:'';if(tag!==upName){if(upName&&u?.phase==='done'){say(`${u.name} is on the printer`);files()}if(upName&&u?.phase==='failed')say(`Upload failed: ${u.error}`);upName=tag||'none'}
+ document.querySelectorAll('.needidle').forEach(b=>b.disabled=!['idle','complete'].includes(s.state)||on);
+ if(wasOnline!==s.online){wasOnline=s.online;if(s.online){files();past()}else for(const i of['files','history'])note($(i),'Printer is offline')}}
+const note=(ul,t)=>{const li=document.createElement('li');li.className='dim';li.textContent=t;ul.replaceChildren(li)};
+const btn=(t,f,c='')=>{const b=document.createElement('button');b.textContent=t;b.className=c;b.onclick=f;return b};
+async function files(){try{const l=await api('/api/files');if(!l.length)return note($('files'),'No files yet');$('files').replaceChildren(...l.map(f=>{const li=document.createElement('li'),n=document.createElement('span');n.textContent=f.name+(f.place==='usb'?' (USB)':'');
+ li.append(n,btn('Print',async()=>{if(await ask('Start this print?',`${f.name}. Check that the vat has resin, the plate is clear and locked, and the cover is on.`,'Start print')){say('Starting…');act('/api/print',{path:f.path},'Print started')}},'needidle'),btn('Delete',async()=>{if(await ask('Delete this file?',`${f.name} will be removed from the printer. This can't be undone.`,'Delete')){await act('/api/delete',{path:f.path},'File deleted');files()}},'needidle'));return li}));draw()}catch(e){note($('files'),e.message)}}
+async function past(){try{const l=await api('/api/history');if(!l.length)return note($('history'),'No prints yet');$('history').replaceChildren(...l.map(h=>{const li=document.createElement('li');if(h.hasThumbnail){const i=new Image();i.alt='';i.loading='lazy';i.src=`/api/history/${h.id}/thumbnail`;i.onerror=()=>i.remove();li.append(i)}const n=document.createElement('span'),d=document.createElement('div');n.textContent=h.name||'Untitled';d.className='dim';d.textContent=[cap(h.result),h.started&&new Date(h.started*1000).toLocaleDateString(),h.resinMl&&`${h.resinMl.toFixed(1)} ml`].filter(Boolean).join(' · ');n.append(d);li.append(n);if(h.hasTimelapse){const a=document.createElement('a');a.className='btn';a.href=`/api/history/${h.id}/timelapse`;a.textContent='Timelapse';a.style.textDecoration='none';li.append(a)}return li}))}catch(e){note($('history'),e.message)}}
+function cam(on){live=on;$('live').hidden=!on;$('camrow').hidden=!on;if(on)$('live').src='/api/camera/stream?'+Date.now();else $('live').removeAttribute('src')}
+$('live').onerror=()=>{if(live){cam(false);say('Camera stopped')}};$('camon').onclick=()=>cam(true);$('camoff').onclick=()=>cam(false);
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&live)cam(false)});
+$('pause').onclick=()=>act('/api/pause',{},'Pausing');$('resume').onclick=()=>act('/api/resume',{},'Resuming');$('stop').onclick=async()=>{if(await ask('Stop this print?','The print ends here and can\'t be resumed.','Stop print'))act('/api/stop',{},'Stopping')};
+$('lapse').onclick=()=>act('/api/timelapse',{enabled:!S.timelapse});
+let sending=false;function send(f){if(!f||sending)return;if(!/\.(goo|ctb)$/i.test(f.name))return say('Only .goo and .ctb files can be sent');sending=true;$('upidle').hidden=true;$('upbusy').hidden=false;const x=new XMLHttpRequest();x.open('POST','/api/upload?name='+encodeURIComponent(f.name));x.setRequestHeader('X-VatWatch','1');x.setRequestHeader('X-Api-Key',key);
+ x.upload.onprogress=e=>{const p=100*e.loaded/e.total;$('upbar').value=p;$('uptext').textContent=`Uploading ${f.name}, ${Math.floor(p)}%`};x.onloadend=()=>{sending=false;let j={};try{j=JSON.parse(x.response)}catch{}if(x.status===401){const k=prompt('API key for this printer');if(k){key=k;store.set(k);return send(f)}}if(x.status!==202)say(cap(j.error)||'Upload failed');draw()};x.send(f)}
+$('pick').onclick=()=>$('fileinput').click();$('fileinput').onchange=e=>{send(e.target.files[0]);e.target.value=''};
+const D=$('drop');for(const e of['dragover','dragleave','drop'])D.addEventListener(e,v=>{v.preventDefault();D.classList.toggle('over',e==='dragover');if(e==='drop')send(v.dataTransfer.files[0])});
+const es=new EventSource('/api/events');es.onmessage=e=>{const was=S.printing;S=JSON.parse(e.data);draw();if(was&&!S.printing)past()};es.onerror=()=>{$('state').textContent='Reconnecting…';$('state').style.color='var(--bad)'};
+</script></body></html>
