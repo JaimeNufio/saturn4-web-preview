@@ -504,13 +504,19 @@ async function startPrint(file) {
   }
 }
 
-async function receive(req, rawName) {
+// Also called on its own before the browser starts sending, so a refusal arrives as a readable message.
+function checkUpload(rawName, size) {
   const name = cleanName(rawName)
   if (!isPlate(name)) throw new HttpError(400, 'only .goo and .ctb files can be sent')
   if (!online) throw new HttpError(503, 'printer is offline')
   if (summary().printing) throw new HttpError(409, 'not while a print is running')
   if (upload && !['done', 'failed'].includes(upload.phase)) throw new HttpError(409, 'another upload is running')
-  if (Number(req.headers['content-length'] || 0) > MAX_BYTES) throw new HttpError(413, 'file is too large')
+  if (size > MAX_BYTES) throw new HttpError(413, 'file is too large')
+  return name
+}
+
+async function receive(req, rawName) {
+  const name = checkUpload(rawName, Number(req.headers['content-length'] || 0))
   const tmp = path.join(TMP, crypto.randomUUID())
   const md5 = crypto.createHash('md5')
   let size = 0
@@ -644,6 +650,7 @@ async function route(req, res) {
     if (API_KEY && !sameKey(req.headers['x-api-key'])) throw new HttpError(401, 'wrong or missing API key')
     if (p === '/api/upload') return json(res, 202, await receive(req, u.searchParams.get('name')))
     const b = await body(req)
+    if (p === '/api/upload/check') { checkUpload(b.name, Number(b.size) || 0); return json(res, 200, { ok: true }) }
     if (p === '/api/camera/reset') { await camera.reset(); return json(res, 200, { ok: true }) }
     if (p === '/api/print') { await startPrint(b.path); return json(res, 200, { ok: true }) }
     if (p === '/api/delete') {
@@ -671,9 +678,10 @@ async function route(req, res) {
 }
 
 const server = http.createServer((req, res) => route(req, res).catch(e => {
-  if (!(e instanceof HttpError)) log('error:', req.method, req.url.split('?')[0], e.message)
+  if (e instanceof HttpError) { if (req.method === 'POST') log(`refused ${req.url.split('?')[0]}: ${e.message}`) } else log('error:', req.method, req.url.split('?')[0], e.message)
   if (res.headersSent) return res.destroy()
-  json(res, e.code >= 400 && e.code < 600 ? e.code : 500, { error: e instanceof HttpError ? e.message : 'something went wrong' }, req.complete ? {} : { connection: 'close' })
+  json(res, e.code >= 400 && e.code < 600 ? e.code : 500, { error: e instanceof HttpError ? e.message : 'something went wrong' }, e.code === 413 ? { connection: 'close' } : {})
+  if (!req.complete && e.code !== 413) req.resume() // read the rest, because hanging up mid-send hides the reason from the browser
 }))
 server.requestTimeout = 0 // large uploads over slow Wi-Fi
 server.listen(PORT, () => log(`VatWatch on :${PORT}, printer ${IP}`))
