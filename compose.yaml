@@ -11,4 +11,5 @@ services:
     environment:
       PRINTER_IP: ${PRINTER_IP:?set PRINTER_IP in .env}
       API_KEY: ${API_KEY:-}
+      CAMERA_LOG: ${CAMERA_LOG:-warning}
       TZ: America/New_York

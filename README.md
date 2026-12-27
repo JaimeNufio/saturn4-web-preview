@@ -40,7 +40,9 @@ Requests that change something are `POST` and need an `X-VatWatch: 1` header, pl
 
 ## Good to know
 
-The printer allows only a couple of camera viewers, and a session that isn't closed properly stays stuck until a power-cycle. VatWatch shares one session between everyone, so stop it with `docker stop`, not `docker kill`, and don't connect other apps to the camera.
+The printer allows only a couple of camera viewers, and a session that isn't closed properly stays stuck until a power-cycle. VatWatch shares one session between everyone and closes it when nobody is watching. The ELEGOO app takes a slot too while its camera is open. Stop the container with `docker stop`, not `docker kill`.
+
+If the camera misbehaves, open **Camera log** under the picture, or `/api/camera/debug`. Set `CAMERA_LOG=debug` for full ffmpeg output.
 
 ## Development
 
