@@ -9,7 +9,7 @@ A simple web page for checking on an ELEGOO Saturn 4 Ultra resin printer, from a
 - Send `.goo` or `.ctb` files, then start, pause or stop prints
 - Feed dashboards and widgets from one small JSON endpoint
 
-> Early version: tested against a simulated printer, not yet on real hardware.
+> Early version. Status, history and camera work on a Saturn 4 Ultra with firmware V1.5.2. Uploads and print controls have only been tested against a simulated printer.
 
 ## Install
 
@@ -32,9 +32,12 @@ Keep it on your home network or VPN. `API_KEY` protects the controls, but anyone
 |---|---|
 | `/api/status` | Everything as flat JSON |
 | `/api/events` | The same JSON, pushed live |
-| `/widget` | Small page to embed |
-| `/api/camera/snapshot.jpg` | One picture |
+| `/widget` | Small page to embed, `/widget?picture` adds the camera |
+| `/api/camera/snapshot.jpg` | Last saved picture, its age is in `/api/status` |
+| `/api/camera/stream` | Live video (MJPEG) |
 | `/metrics` | Prometheus |
+
+Widgets never reach the printer: VatWatch keeps one camera session and serves everyone from it. `CAMERA_MODE` decides when that session is open: `prints` (default, from layer 3), `always`, or `on-demand`.
 
 Requests that change something are `POST` and need an `X-VatWatch: 1` header, plus `X-Api-Key` if you set one.
 
