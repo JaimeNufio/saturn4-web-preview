@@ -247,6 +247,8 @@ async function relay(target) {
     if (setups.delete(cseq) && /^RTSP\/1\.0 200/.test(status)) {
       const t = head.match(/^Transport: *([^\r\n]+)/im)?.[1] || ''
       trace(`printer's video transport: ${t.slice(0, 160) || 'not given'}`)
+      const echoed = t.match(/client_port=(\d+)/i)?.[1]
+      if (echoed && Number(echoed) !== UDP_PORT) trace(`printer misread our port: it will send to ${echoed}, not ${UDP_PORT}`)
       const p = t.match(/server_port=(\d+)(?:-(\d+))?/i)
       if (p) serverPorts = [Number(p[1]), Number(p[2] || Number(p[1]) + 1)]
       head = head.replace(/^Transport:[^\r\n]*/im, 'Transport: RTP/AVP/TCP;unicast;interleaved=0-1')
@@ -275,7 +277,8 @@ async function relay(target) {
         buf = buf.subarray(end + 4)
         if (/^SETUP /.test(req)) {
           setups.add(req.match(/^CSeq: *(\d+)/im)?.[1])
-          req = req.replace(/^Transport:[^\r\n]*/im, `Transport: RTP/AVP;unicast;client_port=${UDP_PORT}-${UDP_PORT + 1}`)
+          // Written exactly like this on purpose: the printer reads nothing but this form and otherwise sends video to a junk port.
+          req = req.replace(/^Transport:[^\r\n]*/im, `Transport: RTP/AVP/UDP;unicast;client_port=${UDP_PORT}-${UDP_PORT + 1}`)
         }
         if (/^TEARDOWN /.test(req)) bye(); else if (!goodbye) up.write(req, 'latin1')
       }
