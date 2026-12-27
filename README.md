@@ -7,6 +7,7 @@ A simple web page for checking on an ELEGOO Saturn 4 Ultra resin printer, from a
 - See progress, time left, temperatures and release film wear
 - Watch the camera
 - Send `.goo` or `.ctb` files, then start, pause or stop prints
+- Browse files and past prints with previews, sorted by date, name, size, resin or print time
 - Feed dashboards and widgets from one small JSON endpoint
 
 > Early version. Status, history and camera work on a Saturn 4 Ultra with firmware V1.5.2. Uploads and print controls have only been tested against a simulated printer.
@@ -48,6 +49,8 @@ Widgets never reach the printer: VatWatch keeps one camera session and serves ev
 Requests that change something are `POST` and need an `X-VatWatch: 1` header, plus `X-Api-Key` if you set one.
 
 ## Good to know
+
+The printer doesn't report file sizes or dates. VatWatch reads those, plus resin, print time and a preview, from each `.goo` you upload through it, and keeps them in the `data` volume. For other files it shows what it can find in the print history.
 
 The printer allows only a couple of camera viewers, and a session that isn't closed properly stays stuck until a power-cycle. VatWatch shares one session between everyone and closes it when nobody is watching. The ELEGOO app takes a slot too while its camera is open. Stop the container with `docker stop`, not `docker kill`.
 

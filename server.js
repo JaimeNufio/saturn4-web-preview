@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import { Library, readGoo, HEADER_BYTES } from './library.js'
 
 const env = process.env
 const IP = (env.PRINTER_IP || '').trim()
@@ -29,6 +30,11 @@ if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(IP)) {
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const log = (...a) => console.log(new Date().toISOString(), ...a)
+let library
+try { library = new Library(env.DATA_DIR || '/data', log) } catch (e) {
+  log(`cannot write to ${env.DATA_DIR || '/data'} (${e.code}), so file details will be lost on restart`)
+  library = new Library(path.join(TMP, 'data'), log)
+}
 class HttpError extends Error { constructor(code, msg) { super(msg); this.code = code } }
 
 // ---------------------------------------------------------------- printer link
@@ -99,7 +105,7 @@ function session() {
       ws = sock; online = true; lastSeen = Date.now()
       log(`connected to ${ident.name || IP}`)
       const quiet = p => p.catch(() => {})
-      quiet(command(1)); quiet(command(0))
+      quiet(command(1)); quiet(command(0)); quiet(scan())
       let n = 0
       timers.push(setInterval(() => {
         if (Date.now() - lastSeen > 45000) return finish(new Error('printer went quiet'))
@@ -491,6 +497,48 @@ async function listFiles() {
   return out
 }
 
+// Keeps the library in step with the printer, so files sent by a slicer get a date too.
+let known = { at: 0, list: [] }
+async function scan(maxAge = 0) {
+  if (Date.now() - known.at <= maxAge) return known.list
+  const list = await listFiles()
+  library.sync(list.map(f => f.path))
+  known = { at: Date.now(), list }
+  return list
+}
+setInterval(() => { if (online && !upload?.phase.match(/ing$/)) scan().catch(() => {}) }, 600000).unref()
+
+const SORTS = { name: f => f.name.toLowerCase(), size: f => f.size, date: f => f.added, ml: f => f.ml, time: f => f.seconds }
+const page = (u, items) => {
+  const from = Math.max(0, parseInt(u.searchParams.get('offset')) || 0), n = Math.min(100, Math.max(1, parseInt(u.searchParams.get('limit')) || 20))
+  return { total: items.length, items: items.slice(from, from + n) }
+}
+async function fileList(u) {
+  const list = await scan(u.searchParams.get('offset') > 0 ? 60000 : 3000)
+  await Promise.race([allPrints().catch(() => {}), sleep(6000)]) // details from past prints, if they come quickly
+  const past = {}
+  for (const h of Object.values(library.prints)) {
+    const p = past[h.name] ??= {}
+    if (h.hasThumbnail && !(p.shot?.started > h.started)) p.shot = h
+    if (h.result === 'completed' && !(p.done?.started > h.started)) p.done = h
+  }
+  const key = SORTS[u.searchParams.get('sort')] || SORTS.date, dir = u.searchParams.get('dir') === 'asc' ? 1 : -1
+  const names = new Intl.Collator('en', { numeric: true }).compare
+  const items = list.map(f => {
+    const i = library.get(f.path) || {}, p = past[f.name] || {}
+    return {
+      ...f, size: i.size ?? null, added: i.added ?? null, layers: i.layers ?? (p.done?.layers || null),
+      ml: i.ml ?? (p.done?.resinMl || null), seconds: i.seconds ?? (p.done?.ended > p.done?.started ? p.done.ended - p.done.started : null),
+      thumbnail: i.preview ? `/api/files/thumbnail?path=${encodeURIComponent(f.path)}&v=${i.added}` : p.shot ? `/api/history/${p.shot.id}/thumbnail` : null,
+    }
+  }).sort((a, b) => {
+    const x = key(a), y = key(b)
+    if (x == null || y == null) return x == null && y == null ? names(a.name, b.name) : x == null ? 1 : -1 // unknown always goes last
+    return (typeof x === 'string' ? names(x, y) : x - y) * dir || names(a.name, b.name)
+  })
+  return page(u, items)
+}
+
 async function startPrint(file) {
   if (!isPath(file) || !isPlate(file)) throw new HttpError(400, 'pick a .goo or .ctb file from the list')
   if (upload && !['done', 'failed'].includes(upload.phase)) throw new HttpError(409, 'wait for the upload to finish')
@@ -530,7 +578,16 @@ async function receive(req, rawName) {
     upload = { name, phase: 'failed', percent: 0, error: e instanceof HttpError ? e.message : 'upload was interrupted' }
     fs.rmSync(tmp, { force: true }); push(); throw e
   }
-  forward(name, tmp, size, md5.digest('hex')).catch(e => {
+  let details = null
+  try {
+    const fh = await fs.promises.open(tmp, 'r'), head = Buffer.alloc(HEADER_BYTES)
+    try { const { bytesRead } = await fh.read(head, 0, HEADER_BYTES, 0); details = readGoo(head.subarray(0, bytesRead)) } finally { await fh.close() }
+  } catch (e) { log('could not read file details:', e.message) }
+  forward(name, tmp, size, md5.digest('hex')).then(() => {
+    const { preview = null, ...rest } = details || {}
+    library.add(`/local/${name}`, { added: Date.now(), size, ...rest }, preview)
+    known.at = 0; upload = { ...upload, phase: 'done' }
+  }).catch(e => {
     log('upload failed:', e.message)
     upload = { ...upload, phase: 'failed', error: e.message }
   }).finally(() => { fs.rmSync(tmp, { force: true }); push() })
@@ -559,24 +616,75 @@ async function forward(name, tmp, size, md5) {
   upload = { ...upload, phase: 'checking' }; push()
   for (let i = 0; i < 40; i++) { // the printer verifies the file before listing it
     await sleep(1500)
-    if ((await listFiles().catch(() => [])).some(f => f.place === 'local' && f.name === name)) { upload = { ...upload, phase: 'done' }; return }
+    if ((await listFiles().catch(() => [])).some(f => f.place === 'local' && f.name === name)) return
   }
   throw new Error('sent, but the printer never listed the file')
 }
 
-async function history() {
-  const ids = ((await command(320)).HistoryData || []).slice(0, 10)
-  if (!ids.length) return []
-  const r = await command(321, { Id: ids }, 12000)
-  return (r.HistoryDetailList || []).map(h => ({
-    id: h.TaskId, name: path.posix.basename(h.TaskName || ''), started: h.BeginTime || null, ended: h.EndTime || null,
-    result: { 1: 'completed', 2: 'error', 3: 'stopped' }[h.TaskStatus] || 'unknown',
-    layers: h.AlreadyPrintLayer ?? null, resinMl: h.CurrentLayerTalVolume ?? null,
-    hasThumbnail: !!h.Thumbnail, hasTimelapse: h.TimeLapseVideoStatus === 1 && !!h.TimeLapseVideoUrl,
-  }))
+// The printer keeps a long history. Finished prints never change, so each is fetched once and remembered.
+let printIds = { at: 0, ids: [] }
+async function fetchPrints(ids) {
+  for (let i = 0; i < ids.length; i += 10) {
+    const r = await command(321, { Id: ids.slice(i, i + 10) }, 12000)
+    for (const h of r.HistoryDetailList || []) library.prints[h.TaskId] = {
+      id: h.TaskId, name: path.posix.basename(h.TaskName || ''), started: h.BeginTime || null, ended: h.EndTime || null,
+      result: { 1: 'completed', 2: 'error', 3: 'stopped' }[h.TaskStatus] || 'unknown',
+      layers: h.AlreadyPrintLayer ?? null, resinMl: h.CurrentLayerTalVolume ?? null,
+      hasThumbnail: !!h.Thumbnail, hasTimelapse: h.TimeLapseVideoStatus === 1 && !!h.TimeLapseVideoUrl,
+      settled: [1, 2, 3].includes(h.TaskStatus) && ![3].includes(h.TimeLapseVideoStatus),
+    }
+  }
+  if (ids.length) library.save()
+}
+async function listPrints(maxAge = 5000) {
+  if (Date.now() - printIds.at > maxAge) {
+    const ids = [...new Set((await command(320)).HistoryData || [])].slice(0, 500)
+    for (const id of Object.keys(library.prints)) if (!ids.includes(id)) delete library.prints[id]
+    printIds = { at: Date.now(), ids }
+  }
+  return printIds.ids
+}
+let gathering = null
+function allPrints() {
+  return gathering ??= (async () => { await fetchPrints((await listPrints(60000)).filter(id => !library.prints[id]?.settled)) })().finally(() => { gathering = null })
+}
+async function history(u) {
+  const { total, items } = page(u, await listPrints(u.searchParams.get('offset') > 0 ? 60000 : 3000))
+  const first = !(u.searchParams.get('offset') > 0)
+  await fetchPrints(items.filter(id => first || !library.prints[id]?.settled)) // the newest may still gain a timelapse
+  return { total, items: items.map(id => library.prints[id]).filter(Boolean).map(({ settled, ...h }) => {
+    const f = library.get(`/local/${h.name}`)
+    return { ...h, resinMl: h.resinMl || (h.result === 'completed' && f?.ml) || null }
+  }) }
 }
 
-async function media(id, kind, res) {
+// The printer's previews are about half a megabyte each, so a small copy is made once and kept.
+let shrinking = Promise.resolve()
+function printThumb(id) {
+  const file = library.thumb('print:' + id)
+  if (fs.existsSync(file)) return file
+  const job = shrinking.then(async () => {
+    if (fs.existsSync(file)) return
+    const r = await printerMedia(id, 'thumbnail')
+    const pic = Buffer.from(await r.arrayBuffer())
+    await new Promise((res, rej) => {
+      const p = spawn('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'image2pipe', '-i', 'pipe:0', '-frames:v', '1', '-vf', 'scale=192:192:force_original_aspect_ratio=decrease', '-f', 'image2', '-c:v', 'png', file + '.new'], { stdio: ['pipe', 'ignore', 'ignore'], timeout: 15000 })
+      p.stdin.on('error', () => {}); p.on('error', rej)
+      p.on('close', c => c ? rej(new HttpError(404, 'preview could not be read')) : res())
+      p.stdin.end(pic)
+    })
+    fs.renameSync(file + '.new', file)
+  })
+  shrinking = job.catch(() => {}) // one at a time, to go easy on the printer
+  return job.then(() => file)
+}
+function sendThumb(res, file) {
+  const pic = fs.readFileSync(file)
+  res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'private, max-age=604800', 'x-content-type-options': 'nosniff' })
+  res.end(pic)
+}
+
+async function printerMedia(id, kind) {
   const h = (await command(321, { Id: [id] })).HistoryDetailList?.[0]
   let url = kind === 'thumbnail' ? h?.Thumbnail : h?.TimeLapseVideoUrl
   if (!url) throw new HttpError(404, 'not available')
@@ -584,9 +692,7 @@ async function media(id, kind, res) {
   if (new URL(url).hostname !== IP) throw new HttpError(502, 'printer returned an unexpected address')
   const r = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(120000) })
   if (!r.ok) throw new HttpError(502, `printer answered ${r.status}`)
-  const type = kind === 'thumbnail' ? 'image/png' : 'video/mp4'
-  res.writeHead(200, { 'content-type': type, 'x-content-type-options': 'nosniff', ...(kind === 'timelapse' && { 'content-disposition': `attachment; filename="timelapse-${id.slice(0, 8)}.mp4"` }) })
-  await pipeline(Readable.fromWeb(r.body), res)
+  return r
 }
 
 function metrics() {
@@ -616,10 +722,20 @@ async function route(req, res) {
       res.write(`data: ${JSON.stringify(summary())}\n\n`)
       listeners.add(res); return res.on('close', () => listeners.delete(res))
     }
-    if (p === '/api/files') return json(res, 200, await listFiles())
-    if (p === '/api/history') return json(res, 200, await history())
+    if (p === '/api/files') return json(res, 200, await fileList(u))
+    if (p === '/api/files/thumbnail') {
+      const f = u.searchParams.get('path')
+      if (!isPath(f) || !library.get(f)?.preview) throw new HttpError(404, 'no preview')
+      return sendThumb(res, library.thumb(f))
+    }
+    if (p === '/api/history') return json(res, 200, await history(u))
     const m = p.match(/^\/api\/history\/([\w-]{1,80})\/(thumbnail|timelapse)$/)
-    if (m) return media(m[1], m[2], res)
+    if (m && m[2] === 'thumbnail') return sendThumb(res, await printThumb(m[1]))
+    if (m) {
+      const r = await printerMedia(m[1], 'timelapse')
+      res.writeHead(200, { 'content-type': 'video/mp4', 'x-content-type-options': 'nosniff', 'content-disposition': `attachment; filename="timelapse-${m[1].slice(0, 8)}.mp4"` })
+      return pipeline(Readable.fromWeb(r.body), res)
+    }
     if (p === '/api/camera/debug') return json(res, 200, camera.debug())
     if (p === '/api/camera/snapshot.jpg') { // always the saved picture: widgets can ask as often as they like without touching the printer
       if (!camera.frame) throw new HttpError(404, 'no picture yet')
@@ -660,6 +776,7 @@ async function route(req, res) {
       const r = await command(259, { FileList: [b.path], FolderList: [] })
       if (r.Ack) throw new HttpError(409, 'printer refused to delete it')
       if ((await listFiles()).some(f => f.path === b.path)) throw new HttpError(502, 'printer said yes, but the file is still there')
+      library.remove(b.path); known.at = 0
       return json(res, 200, { ok: true })
     }
     if (p === '/api/timelapse') {
@@ -692,6 +809,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => {
   if (closing) return
   closing = true
   await camera.stop('app is shutting down')
+  library.flush()
   fs.rmSync(TMP, { recursive: true, force: true })
   process.exit(0)
 })
