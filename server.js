@@ -2,6 +2,7 @@
 // No npm dependencies. Needs Node 22+ (built-in WebSocket) and ffmpeg for the camera.
 import http from 'node:http'
 import dgram from 'node:dgram'
+import net from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -123,6 +124,7 @@ function onMessage(text) {
     camera.guard(); push()
   } else if (topic.startsWith('sdcp/attributes/')) {
     attrs = m.Attributes || m.Data?.Attributes || attrs
+    camera.count()
     push()
   }
 }
@@ -191,8 +193,72 @@ function push() { // at most 4 updates a second
 setInterval(() => { for (const r of listeners) r.write(': keep-alive\n\n') }, 25000).unref()
 
 // ---------------------------------------------------------------- camera: one upstream session shared by every viewer
+const note = [] // recent camera events, shown on the page and at /api/camera/debug
+function trace(msg) {
+  const last = note.slice(-6).find(e => e.msg === msg) // fold repeats instead of flooding the log
+  if (last) { last.times++; last.at = new Date().toISOString(); return }
+  note.push({ at: new Date().toISOString(), msg, times: 1 })
+  if (note.length > 200) note.shift()
+  log('camera:', msg)
+}
+const START_TIMEOUT = 20000, STALL_TIMEOUT = 15000
+
+// ffmpeg often exits without sending TEARDOWN, which leaves a camera slot taken on the printer. So ffmpeg talks to this
+// local relay, and the relay owns the printer's session: however ffmpeg ends, TEARDOWN is sent and its reply awaited.
+async function relay(target) {
+  const to = new URL(target), base = target.replace(/\/+$/, '')
+  let up = null, session = null, tail = '', goodbye = null, answered = null, closed
+  const done = new Promise(res => { closed = res })
+  const server = net.createServer(client => {
+    server.close()
+    up = net.connect({ host: to.hostname, port: Number(to.port) || 554 })
+    let buf = Buffer.alloc(0)
+    client.on('data', d => { // requests are text, mixed with binary frames that start with "$"
+      buf = Buffer.concat([buf, d])
+      while (buf.length) {
+        if (buf[0] === 0x24) {
+          if (buf.length < 4 || buf.length < 4 + buf.readUInt16BE(2)) return
+          const n = 4 + buf.readUInt16BE(2)
+          if (!goodbye) up.write(buf.subarray(0, n))
+          buf = buf.subarray(n); continue
+        }
+        const end = buf.indexOf('\r\n\r\n')
+        if (end < 0) return
+        const req = buf.subarray(0, end + 4).toString('latin1').replace(/^(\w+) rtsp:\/\/127\.0\.0\.1:\d+/, `$1 rtsp://${to.host}`)
+        buf = buf.subarray(end + 4)
+        if (/^TEARDOWN /.test(req)) bye(); else if (!goodbye) up.write(req, 'latin1')
+      }
+    })
+    up.on('data', d => {
+      if (!session || goodbye) {
+        tail = (tail + d.toString('latin1')).slice(-70000)
+        session ??= tail.match(/^Session: *([^;\r\n]+)/im)?.[1] || null
+        if (goodbye && /CSeq: *99999\b/i.test(tail)) answered?.('printer confirmed it')
+      }
+      if (!goodbye) client.write(d)
+    })
+    for (const x of [client, up]) x.on('error', () => {})
+    client.on('close', bye)
+    up.on('close', () => { client.destroy(); answered?.('printer closed the connection'); if (!goodbye) { trace('printer closed the camera connection'); closed() } })
+  })
+  function bye() {
+    return goodbye ??= (async () => {
+      if (up && !up.destroyed && session) {
+        const reply = new Promise(res => { answered = res; setTimeout(res, 3000, 'no answer from the printer') })
+        up.write(`TEARDOWN ${base} RTSP/1.0\r\nCSeq: 99999\r\nSession: ${session}\r\nUser-Agent: VatWatch\r\n\r\n`)
+        trace(`ended the camera session: ${await reply}`)
+      }
+      up?.end(); up?.destroySoon()
+      server.close(); closed()
+    })()
+  }
+  await new Promise((res, rej) => server.once('error', rej).listen(0, '127.0.0.1', res))
+  return { url: `rtsp://127.0.0.1:${server.address().port}${to.pathname}${to.search}`, bye, done }
+}
+
 const camera = {
-  proc: null, starting: null, stopping: null, viewers: new Set(), frame: null, frameAt: 0, idle: null,
+  proc: null, link: null, starting: null, stopping: null, viewers: new Set(), idle: null, watch: null,
+  frame: null, frameAt: 0, frames: 0, startedAt: 0, lastExit: null, lastRefusal: null, slots: null,
 
   blocked() {
     if (!online) return 'printer is offline'
@@ -200,80 +266,133 @@ const camera = {
     if (attrs.CameraStatus === 0) return 'printer reports no camera'
     const p = rawStatus.PrintInfo || {}
     if ([].concat(rawStatus.CurrentStatus ?? 0).includes(1) && (p.CurrentLayer || 0) < CAMERA_FROM_LAYER) return `camera opens at layer ${CAMERA_FROM_LAYER}`
-    const used = attrs.NumberOfVideoStreamConnected, max = attrs.MaximumVideoStreamAllowed
-    if (!this.proc && !this.starting && max && used >= max) return 'all camera slots on the printer are in use; close other viewers or power-cycle it'
     return null
   },
-  available() { const why = this.blocked(); return { ready: !why, reason: why, live: !!this.proc } },
-  guard() { if (this.proc && this.blocked()) this.stop() },
+  // The printer's session count is shown but never used to refuse: it lags, and only the printer knows if a slot is free.
+  available() { const why = this.blocked(); return { ready: !why, reason: why, live: !!this.proc, used: attrs.NumberOfVideoStreamConnected ?? null, max: attrs.MaximumVideoStreamAllowed ?? null } },
+  guard() { const why = this.blocked(); if (this.proc && why) this.stop(why) },
+  count() {
+    const now = `${attrs.NumberOfVideoStreamConnected ?? '?'} of ${attrs.MaximumVideoStreamAllowed ?? '?'}`
+    if (now !== this.slots) { trace(`printer reports ${now} camera sessions in use`); this.slots = now }
+  },
+  // The count only arrives when asked for, so ask a few times around every open and close.
+  recount() { for (const ms of [500, 3000, 8000, 15000]) setTimeout(() => command(1).catch(() => {}), ms).unref() },
 
   async start() {
     if (this.stopping) await this.stopping
     if (this.proc) return
-    return this.starting ??= (async () => {
-      let url = env.CAMERA_URL
-      if (!url) {
-        const r = await command(386, { Enable: 1 })
-        if (r.Ack) throw new HttpError(503, r.Ack === 1 ? 'all camera slots on the printer are in use' : r.Ack === 2 ? 'printer reports no camera' : 'camera refused to start')
-        url = r.VideoUrl || `rtsp://${IP}:554/video`
-        if (!/^rtsp:\/\//i.test(url)) url = 'rtsp://' + url
-        if (new URL(url).hostname !== IP) throw new HttpError(502, 'printer returned an unexpected camera address')
-      }
-      const input = /^rtsp:/i.test(url) ? ['-rtsp_transport', 'tcp', '-i', url] : ['-re', '-stream_loop', '-1', '-i', url]
-      const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-nostdin', ...input, '-an', '-vf', `fps=${FPS},scale=${WIDTH}:-2`, '-c:v', 'mjpeg', '-q:v', '6', '-f', 'image2pipe', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] })
-      let buf = Buffer.alloc(0)
-      proc.stdout.on('data', d => {
-        buf = Buffer.concat([buf, d])
-        for (let end; (end = buf.indexOf(Buffer.from([0xff, 0xd9]))) !== -1;) {
-          this.emit(buf.subarray(0, end + 2)); buf = buf.subarray(end + 2)
-        }
-        if (buf.length > 8e6) buf = Buffer.alloc(0)
-      })
-      proc.stderr.on('data', d => log('camera:', String(d).trim().slice(0, 300)))
-      proc.on('error', e => log('camera:', e.message))
-      proc.on('close', () => {
-        if (this.proc === proc) this.proc = null
-        for (const v of [...this.viewers]) v.end()
-        push()
-      })
-      this.proc = proc
-      push()
-    })().finally(() => { this.starting = null })
+    return this.starting ??= this.open().finally(() => { this.starting = null; if (!this.viewers.size) this.remove(null) })
   },
-  emit(jpg) { this.frame = Buffer.from(jpg); this.frameAt = Date.now(); for (const v of this.viewers) v.frame(this.frame) },
-  // SIGTERM lets ffmpeg close the RTSP session. SIGKILL would leak one of the printer's few slots until a power-cycle.
-  stop() {
+  async open() {
+    let url = env.CAMERA_URL
+    if (!url) {
+      const r = await command(386, { Enable: 1 })
+      trace(`asked the printer to open the camera: code ${r.Ack ?? '?'}, address ${r.VideoUrl || 'none'}`)
+      if (r.Ack) {
+        this.recount()
+        this.lastRefusal = r.Ack === 1 ? 'printer says all camera slots are in use; close the camera in the ELEGOO app or slicer, then try again' : r.Ack === 2 ? 'printer reports no camera' : `camera refused to start (code ${r.Ack})`
+        throw new HttpError(503, this.lastRefusal)
+      }
+      this.lastRefusal = null
+      url = r.VideoUrl || `rtsp://${IP}:554/video`
+      if (!/^rtsp:\/\//i.test(url)) url = 'rtsp://' + url
+      if (new URL(url).hostname !== IP) { this.release(); throw new HttpError(502, 'printer returned an unexpected camera address') }
+    }
+    const link = /^rtsp:/i.test(url) ? await relay(url) : null
+    if (link) url = link.url
+    this.link = link
+    const input = /^rtsp:/i.test(url) ? ['-rtsp_transport', 'tcp', '-timeout', '10000000', '-i', url] : ['-re', '-stream_loop', '-1', '-i', url]
+    const level = ['error', 'warning', 'info', 'verbose', 'debug'].includes(env.CAMERA_LOG) ? env.CAMERA_LOG : 'warning'
+    const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', `repeat+${level}`, '-nostats', '-nostdin', ...input, '-an', '-vf', `fps=${FPS},scale=${WIDTH}:-2`, '-c:v', 'mjpeg', '-q:v', '6', '-f', 'image2pipe', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    this.proc = proc; this.startedAt = Date.now(); this.frames = 0; this.frameAt = 0
+    trace(`ffmpeg started (pid ${proc.pid})`)
+    let buf = Buffer.alloc(0), errs = ''
+    proc.stdout.on('data', d => {
+      buf = Buffer.concat([buf, d])
+      for (let end; (end = buf.indexOf(Buffer.from([0xff, 0xd9]))) !== -1;) { this.emit(buf.subarray(0, end + 2)); buf = buf.subarray(end + 2) }
+      if (buf.length > 8e6) buf = Buffer.alloc(0)
+    })
+    proc.stderr.on('data', d => {
+      const lines = (errs + d).split(/[\r\n]+/)
+      errs = lines.pop().slice(-2000)
+      for (const l of lines) if (l.trim()) trace('ffmpeg: ' + l.trim().replace(/ @ 0x[0-9a-f]+/g, '').slice(0, 300))
+    })
+    proc.on('error', e => trace('ffmpeg: ' + e.message))
+    this.watch = setInterval(() => {
+      const quiet = Date.now() - (this.frameAt || this.startedAt)
+      if (quiet > (this.frames ? STALL_TIMEOUT : START_TIMEOUT)) this.stop(this.frames ? `no picture for ${Math.round(quiet / 1000)} s` : 'the first picture never arrived')
+    }, 2000)
+    proc.on('close', async (code, signal) => {
+      clearInterval(this.watch)
+      if (errs.trim()) trace('ffmpeg: ' + errs.trim().slice(0, 300))
+      this.lastExit = { at: new Date().toISOString(), code, signal, frames: this.frames, ranSeconds: Math.round((Date.now() - this.startedAt) / 1000) }
+      trace(`ffmpeg ended (code ${code}, signal ${signal || 'none'}) after ${this.lastExit.ranSeconds} s and ${this.frames} pictures`)
+      if (this.proc === proc) this.proc = null
+      for (const v of [...this.viewers]) v.end()
+      push()
+      if (!this.stopping) { await link?.bye(); this.release() } // it quit by itself, so the printer still has to be told
+    })
+    this.recount(); push()
+  },
+  emit(jpg) {
+    if (!this.frames++) trace(`first picture after ${((Date.now() - this.startedAt) / 1000).toFixed(1)} s`)
+    this.frame = Buffer.from(jpg); this.frameAt = Date.now()
+    for (const v of this.viewers) v.frame(this.frame)
+  },
+  async release() {
+    if (env.CAMERA_URL) return
+    const r = await command(386, { Enable: 0 }).catch(e => ({ Ack: e.message }))
+    trace(`told the printer the camera is closed: code ${r.Ack ?? '?'}`)
+    this.recount()
+  },
+  stop(why = 'requested') {
     const proc = this.proc
     if (!proc) return this.stopping || Promise.resolve()
-    return this.stopping ??= new Promise(res => {
-      const late = setTimeout(() => { log('camera did not close cleanly'); proc.kill('SIGKILL') }, 6000)
-      proc.once('close', () => { clearTimeout(late); res() })
-      proc.kill('SIGTERM')
-    }).then(async () => { if (!env.CAMERA_URL) await command(386, { Enable: 0 }).catch(() => {}); command(1).catch(() => {}) }).finally(() => { this.stopping = null })
+    const link = this.link
+    return this.stopping ??= (async () => {
+      trace(`closing the camera: ${why}`)
+      await link?.bye()
+      await new Promise(res => {
+        const late = setTimeout(() => proc.kill('SIGKILL'), 4000)
+        proc.once('close', () => { clearTimeout(late); res() })
+        if (proc.exitCode !== null || proc.signalCode) { clearTimeout(late); return res() }
+        proc.kill('SIGTERM')
+      })
+      await this.release()
+    })().finally(() => { this.stopping = null })
   },
   async add(viewer) {
     const why = this.blocked()
     if (why) throw new HttpError(409, why)
     clearTimeout(this.idle)
     this.viewers.add(viewer)
-    try { await this.start() } catch (e) { this.remove(viewer); throw e }
+    trace(`viewer joined, ${this.viewers.size} watching`)
+    try { await this.start() } catch (e) { trace(`could not open the camera: ${e.message}`); this.remove(viewer); throw e }
   },
   remove(viewer) {
-    this.viewers.delete(viewer)
+    if (this.viewers.delete(viewer)) trace(`viewer left, ${this.viewers.size} watching`)
     clearTimeout(this.idle)
-    if (!this.viewers.size) this.idle = setTimeout(() => { if (!this.viewers.size) this.stop() }, 8000)
+    if (!this.viewers.size) this.idle = setTimeout(() => { if (!this.viewers.size) this.stop('nobody is watching') }, 8000)
   },
   async snapshot() {
     if (this.frame && Date.now() - this.frameAt < 30000) return this.frame
     let viewer
     try {
       return await new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new HttpError(504, 'camera sent no picture')), 12000)
+        const t = setTimeout(() => reject(new HttpError(504, 'camera sent no picture')), START_TIMEOUT)
         const settle = fn => v => { clearTimeout(t); fn(v) }
         viewer = { frame: settle(resolve), end: () => settle(reject)(new HttpError(502, 'camera stopped')) }
         this.add(viewer).catch(settle(reject))
       })
     } finally { this.remove(viewer) }
+  },
+  async reset() { trace('reset requested'); if (this.proc) await this.stop('reset'); else await this.release(); this.lastRefusal = null; push() },
+  debug() {
+    return {
+      now: new Date().toISOString(), firmware: attrs.FirmwareVersion || null, ...this.available(), viewers: this.viewers.size,
+      ffmpeg: this.proc ? { pid: this.proc.pid, upSeconds: Math.round((Date.now() - this.startedAt) / 1000), pictures: this.frames, secondsSincePicture: this.frameAt ? Math.round((Date.now() - this.frameAt) / 1000) : null } : null,
+      lastExit: this.lastExit, lastRefusal: this.lastRefusal, cameraStatus: attrs.CameraStatus ?? null, events: note,
+    }
   },
 }
 
@@ -298,7 +417,7 @@ async function startPrint(file) {
   if (!isPath(file) || !isPlate(file)) throw new HttpError(400, 'pick a .goo or .ctb file from the list')
   if (upload && !['done', 'failed'].includes(upload.phase)) throw new HttpError(409, 'wait for the upload to finish')
   if (!['idle', 'complete'].includes(summary().state)) throw new HttpError(409, `printer is ${summary().state}`)
-  await camera.stop()
+  await camera.stop('a print is starting')
   for (let i = 0; ; i++) { // a file that has only just landed is refused as "busy" for a few seconds
     const r = await command(128, { Filename: file, StartLayer: 0 }, 15000)
     if (!r.Ack) return
@@ -417,6 +536,7 @@ async function route(req, res) {
     if (p === '/api/history') return json(res, 200, await history())
     const m = p.match(/^\/api\/history\/([\w-]{1,80})\/(thumbnail|timelapse)$/)
     if (m) return media(m[1], m[2], res)
+    if (p === '/api/camera/debug') return json(res, 200, camera.debug())
     if (p === '/api/camera/snapshot.jpg') { const f = await camera.snapshot(); res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store', 'access-control-allow-origin': '*' }); return res.end(f) }
     if (p === '/api/camera/stream') {
       let open = false
@@ -441,6 +561,7 @@ async function route(req, res) {
     if (API_KEY && !sameKey(req.headers['x-api-key'])) throw new HttpError(401, 'wrong or missing API key')
     if (p === '/api/upload') return json(res, 202, await receive(req, u.searchParams.get('name')))
     const b = await body(req)
+    if (p === '/api/camera/reset') { await camera.reset(); return json(res, 200, { ok: true }) }
     if (p === '/api/print') { await startPrint(b.path); return json(res, 200, { ok: true }) }
     if (p === '/api/delete') {
       if (!isPath(b.path) || !isPlate(b.path)) throw new HttpError(400, 'pick a file from the list')
@@ -479,7 +600,7 @@ let closing = false
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => {
   if (closing) return
   closing = true
-  await camera.stop()
+  await camera.stop('app is shutting down')
   fs.rmSync(TMP, { recursive: true, force: true })
   process.exit(0)
 })
