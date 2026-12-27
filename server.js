@@ -648,6 +648,7 @@ async function route(req, res) {
     // A custom header cannot be sent by another website without a CORS preflight, which is never granted here.
     if (req.headers['x-vatwatch'] !== '1') throw new HttpError(403, 'missing X-VatWatch: 1 header')
     if (API_KEY && !sameKey(req.headers['x-api-key'])) throw new HttpError(401, 'wrong or missing API key')
+    if (p === '/api/auth/check') return json(res, 200, { ok: true })
     if (p === '/api/upload') return json(res, 202, await receive(req, u.searchParams.get('name')))
     const b = await body(req)
     if (p === '/api/upload/check') { checkUpload(b.name, Number(b.size) || 0); return json(res, 200, { ok: true }) }
