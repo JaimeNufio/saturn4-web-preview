@@ -56,7 +56,7 @@ The printer allows only a couple of camera viewers, and a session that isn't clo
 
 The printer sends video over UDP, so ports 8486-8487/udp must reach the container. Change them with `CAMERA_UDP_PORT`.
 
-If the camera misbehaves, open **Camera log** under the picture, or `/api/camera/debug`. Set `CAMERA_LOG=debug` for full ffmpeg output.
+If the camera misbehaves, check the camera log in **Settings**, or `/api/camera/debug`. Set `CAMERA_LOG=debug` for full ffmpeg output.
 
 ## Development
 
