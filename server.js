@@ -40,6 +40,7 @@ const PRINT_ERR = { 1: 'file failed its checksum', 2: 'file could not be read', 
 let ws = null, ident = null, online = false, lastSeen = 0, rawStatus = {}, attrs = {}
 let upload = null // { name, phase, percent, error }
 const waiting = new Map()
+let closing = false
 
 function identify() {
   return new Promise((resolve, reject) => {
@@ -201,6 +202,7 @@ function trace(msg) {
   if (note.length > 200) note.shift()
   log('camera:', msg)
 }
+const CAMERA_MODE = ['prints', 'always', 'on-demand'].includes(env.CAMERA_MODE) ? env.CAMERA_MODE : 'prints'
 const START_TIMEOUT = 20000, STALL_TIMEOUT = 15000
 
 // Sits between ffmpeg and the printer's camera for two reasons:
@@ -318,7 +320,7 @@ async function relay(target) {
 
 const camera = {
   proc: null, link: null, starting: null, stopping: null, viewers: new Set(), idle: null, watch: null,
-  frame: null, frameAt: 0, frames: 0, startedAt: 0, lastExit: null, lastRefusal: null, slots: null,
+  frame: null, frameAt: 0, savedAt: 0, frames: 0, startedAt: 0, lastExit: null, lastRefusal: null, slots: null,
 
   blocked() {
     if (!online) return 'printer is offline'
@@ -329,7 +331,8 @@ const camera = {
     return null
   },
   // The printer's session count is shown but never used to refuse: it lags, and only the printer knows if a slot is free.
-  available() { const why = this.blocked(); return { ready: !why, reason: why, live: !!this.proc, used: attrs.NumberOfVideoStreamConnected ?? null, max: attrs.MaximumVideoStreamAllowed ?? null } },
+  available() { const why = this.blocked(); return { ready: !why, reason: why, live: !!this.proc, used: attrs.NumberOfVideoStreamConnected ?? null, max: attrs.MaximumVideoStreamAllowed ?? null, mode: CAMERA_MODE, ...this.picture() } },
+  picture() { return this.frame ? { pictureAt: new Date(this.savedAt).toISOString(), pictureAgeSeconds: Math.round((Date.now() - this.savedAt) / 1000) } : { pictureAt: null, pictureAgeSeconds: null } },
   guard() { const why = this.blocked(); if (this.proc && why) this.stop(why) },
   count() {
     const now = `${attrs.NumberOfVideoStreamConnected ?? '?'} of ${attrs.MaximumVideoStreamAllowed ?? '?'}`
@@ -398,7 +401,7 @@ const camera = {
   },
   emit(jpg) {
     if (!this.frames++) trace(`first picture after ${((Date.now() - this.startedAt) / 1000).toFixed(1)} s`)
-    this.frame = Buffer.from(jpg); this.frameAt = Date.now()
+    this.frame = Buffer.from(jpg); this.frameAt = this.savedAt = Date.now()
     for (const v of this.viewers) v.frame(this.frame)
   },
   async release() {
@@ -428,25 +431,13 @@ const camera = {
     if (why) throw new HttpError(409, why)
     clearTimeout(this.idle)
     this.viewers.add(viewer)
-    trace(`viewer joined, ${this.viewers.size} watching`)
+    trace(`${viewer.label || 'viewer'} joined, ${this.viewers.size} watching`)
     try { await this.start() } catch (e) { trace(`could not open the camera: ${e.message}`); this.remove(viewer); throw e }
   },
   remove(viewer) {
-    if (this.viewers.delete(viewer)) trace(`viewer left, ${this.viewers.size} watching`)
+    if (this.viewers.delete(viewer)) trace(`${viewer.label || 'viewer'} left, ${this.viewers.size} watching`)
     clearTimeout(this.idle)
     if (!this.viewers.size) this.idle = setTimeout(() => { if (!this.viewers.size) this.stop('nobody is watching') }, 8000)
-  },
-  async snapshot() {
-    if (this.frame && Date.now() - this.frameAt < 30000) return this.frame
-    let viewer
-    try {
-      return await new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new HttpError(504, 'camera sent no picture')), START_TIMEOUT)
-        const settle = fn => v => { clearTimeout(t); fn(v) }
-        viewer = { frame: settle(resolve), end: () => settle(reject)(new HttpError(502, 'camera stopped')) }
-        this.add(viewer).catch(settle(reject))
-      })
-    } finally { this.remove(viewer) }
   },
   async reset() { trace('reset requested'); if (this.proc) await this.stop('reset'); else await this.release(); this.lastRefusal = null; push() },
   debug() {
@@ -457,6 +448,31 @@ const camera = {
     }
   },
 }
+
+// Holds one steady session open so the saved picture stays fresh, instead of opening the camera again for every request.
+const keeper = {
+  viewer: null, retryAt: 0, failures: 0, lastPrinting: 0,
+  wanted() {
+    if (CAMERA_MODE === 'on-demand' || camera.blocked()) return false
+    if (CAMERA_MODE === 'always') return true
+    if (summary().printing) this.lastPrinting = Date.now()
+    return Date.now() - this.lastPrinting < 60000 // stay a minute longer to catch the finished print
+  },
+  async tick() {
+    const want = this.wanted()
+    if (!want) { if (this.viewer) { const v = this.viewer; this.viewer = null; camera.remove(v) } return }
+    if (this.viewer) { if (camera.frames > 20) this.failures = 0; return }
+    if (Date.now() < this.retryAt) return
+    const v = this.viewer = { label: 'picture saver', frame() {}, end: () => { if (this.viewer === v) this.failed(v) } }
+    try { await camera.add(v) } catch { if (this.viewer === v) this.failed(v) }
+  },
+  failed(v) {
+    this.viewer = null
+    camera.remove(v)
+    this.retryAt = Date.now() + Math.min(300000, 15000 * 2 ** this.failures++) // back off, so a refusing printer is not hammered
+  },
+}
+setInterval(() => { if (!closing) keeper.tick() }, 3000).unref()
 
 // ---------------------------------------------------------------- files and prints
 const cleanName = n => path.basename(String(n || '').replaceAll('\\', '/')).replace(/[\x00-\x1f"<>|:*?]/g, '_').slice(0, 120)
@@ -599,7 +615,12 @@ async function route(req, res) {
     const m = p.match(/^\/api\/history\/([\w-]{1,80})\/(thumbnail|timelapse)$/)
     if (m) return media(m[1], m[2], res)
     if (p === '/api/camera/debug') return json(res, 200, camera.debug())
-    if (p === '/api/camera/snapshot.jpg') { const f = await camera.snapshot(); res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store', 'access-control-allow-origin': '*' }); return res.end(f) }
+    if (p === '/api/camera/snapshot.jpg') { // always the saved picture: widgets can ask as often as they like without touching the printer
+      if (!camera.frame) throw new HttpError(404, 'no picture yet')
+      const pic = camera.picture()
+      res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store', 'access-control-allow-origin': '*', 'access-control-expose-headers': 'x-picture-age', 'last-modified': new Date(pic.pictureAt).toUTCString(), 'x-picture-age': pic.pictureAgeSeconds })
+      return res.end(camera.frame)
+    }
     if (p === '/api/camera/stream') {
       let open = false
       const viewer = {
@@ -658,7 +679,6 @@ server.requestTimeout = 0 // large uploads over slow Wi-Fi
 server.listen(PORT, () => log(`VatWatch on :${PORT}, printer ${IP}`))
 connectLoop()
 
-let closing = false
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => {
   if (closing) return
   closing = true
