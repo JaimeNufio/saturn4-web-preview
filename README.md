@@ -30,7 +30,7 @@ Keep it on your home network or VPN: anyone who can reach the page can see the s
 
 Optional. Set `API_KEY` in `.env` to lock uploads and print controls (make one with `openssl rand -hex 24`), then run `docker compose up -d`.
 
-The page asks for the key the first time you upload or control a print. Paste the same value, and that browser remembers it. Leave `API_KEY` blank to turn this off.
+Then open **Settings** (the cog, top right) and paste the same value. Each browser remembers it. Leave `API_KEY` blank to turn this off.
 
 ## Widgets
 
