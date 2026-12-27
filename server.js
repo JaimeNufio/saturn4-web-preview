@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { Library, readGoo, HEADER_BYTES } from './library.js'
+import { Library, readDetails } from './library.js'
 
 const env = process.env
 const IP = (env.PRINTER_IP || '').trim()
@@ -581,8 +581,8 @@ async function receive(req, rawName) {
   }
   let details = null
   try {
-    const fh = await fs.promises.open(tmp, 'r'), head = Buffer.alloc(HEADER_BYTES)
-    try { const { bytesRead } = await fh.read(head, 0, HEADER_BYTES, 0); details = readGoo(head.subarray(0, bytesRead)) } finally { await fh.close() }
+    const fh = await fs.promises.open(tmp, 'r')
+    try { details = await readDetails(fh, size) } finally { await fh.close() }
   } catch (e) { log('could not read file details:', e.message) }
   forward(name, tmp, size, md5.digest('hex')).then(() => {
     const { preview = null, ...rest } = details || {}

@@ -50,7 +50,7 @@ Requests that change something are `POST` and need an `X-VatWatch: 1` header, pl
 
 ## Good to know
 
-The printer doesn't report file sizes or dates. VatWatch reads those, plus resin, print time and a preview, from each `.goo` you upload through it, and keeps them in the `data` volume. For other files it shows what it can find in the print history.
+The printer doesn't report file sizes or dates. VatWatch reads those, plus resin, print time and a preview, from each `.goo` or `.ctb` you upload through it, and keeps them in the `data` volume. For files sent another way, or a `.ctb` it can't read, it shows what it can find in the print history.
 
 The printer allows only a couple of camera viewers, and a session that isn't closed properly stays stuck until a power-cycle. VatWatch shares one session between everyone and closes it when nobody is watching. The ELEGOO app takes a slot too while its camera is open. Stop the container with `docker stop`, not `docker kill`.
 
@@ -63,6 +63,7 @@ If the camera misbehaves, check the camera log in **Settings**, or `/api/camera/
 ```bash
 bun test/fake-printer.js                 # simulated printer
 PRINTER_IP=127.0.0.1 node server.js      # needs Node 22+
+npm test                                 # file reader tests
 ```
 
 Not affiliated with ELEGOO.

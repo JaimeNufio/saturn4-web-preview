@@ -11,9 +11,9 @@ const TEXT = 4 + 8 + 32 + 24 + 24 + 32 + 32 + 32 + 2 + 2 + 2
 const PREVIEW = TEXT + SMALL * SMALL * 2 + 2
 const SETTINGS = PREVIEW + BIG * BIG * 2 + 2
 const TOTALS = SETTINGS + 136 // print time, volume, weight, price, currency
-export const HEADER_BYTES = TOTALS + 24
+const HEADER_BYTES = TOTALS + 24
 
-export function readGoo(b) {
+function readGoo(b) {
   if (b.length < HEADER_BYTES || b.subarray(4, 12).toString('hex') !== '07000000444c5000') return null
   const layers = b.readUInt32BE(SETTINGS), seconds = b.readUInt32BE(TOTALS), volume = b.readFloatBE(TOTALS + 4)
   const rgb = Buffer.alloc(BIG * BIG * 3)
@@ -24,12 +24,78 @@ export function readGoo(b) {
     rgb[i * 3] = (v >> 11) * 255 / 31; rgb[i * 3 + 1] = (v >> 5 & 63) * 255 / 63; rgb[i * 3 + 2] = (v & 31) * 255 / 31
   }
   return {
-    layers: layers > 0 && layers < 1e6 ? layers : null,
-    seconds: seconds > 0 && seconds < 3e6 ? seconds : null,
-    ml: volume > 0 && volume < 1e7 ? Math.round((volume > 2000 ? volume / 1000 : volume) * 10) / 10 : null, // slicers write mm3 or ml
+    layers: within(layers, 1e6), seconds: within(seconds, 3e6),
+    ml: tenth(within(volume > 2000 ? volume / 1000 : volume, 1e4)), // slicers write mm3 or ml
     preview: seen ? png(BIG, BIG, rgb) : null,
   }
 }
+
+// ---- .ctb (little endian): a short header that points at everything else, so it is read in pieces.
+// Versions 2 to 5 share a plain header. The encrypted kind keeps the same fields in a block locked with one key that is
+// the same in every file. Layout from sc-sla-formats (Apache-2.0) and UVtools; no code is copied from either.
+const CTB_PLAIN = [0x12fd0086, 0x12fd0106], CTB_LOCKED = 0x12fd0107
+const CTB_KEY = Buffer.from('d05b8e3371de3d1ae54f22dddf5bfd94ab5d643a9d7ebfaf4203f310d8522aea', 'hex')
+const CTB_IV = Buffer.from('0f010a05050b060708060a0c0c0d090f', 'hex')
+const MAX_SIDE = 2048 // real previews are a few hundred pixels wide
+
+async function readCtb(read) {
+  const head = await read(0, 48), version = head?.readUInt32LE(head.readUInt32LE(0) === CTB_LOCKED ? 16 : 4)
+  if (!head || version < 2 || version > 5) return null
+  let layers, seconds, volume, previews
+  if (head.readUInt32LE(0) === CTB_LOCKED) {
+    const block = head.readUInt32LE(4) >= 112 && await read(head.readUInt32LE(8), 112) // the rest of the block isn't needed
+    if (!block) return null
+    const aes = crypto.createDecipheriv('aes-256-cbc', CTB_KEY, CTB_IV).setAutoPadding(false)
+    const b = Buffer.concat([aes.update(block), aes.final()])
+    layers = b.readUInt32LE(64); previews = [b.readUInt32LE(68), b.readUInt32LE(72)]; seconds = b.readUInt32LE(76); volume = b.readFloatLE(104)
+  } else {
+    const b = await read(0, 112)
+    if (!b) return null
+    layers = b.readUInt32LE(68); previews = [b.readUInt32LE(60), b.readUInt32LE(72)]; seconds = b.readUInt32LE(76)
+    volume = (b.readUInt32LE(84) && await read(b.readUInt32LE(84), 24))?.readFloatLE(20)
+  }
+  if (!within(layers, 1e6)) return null // damaged, so nothing else in it can be trusted
+  let preview = null
+  for (const at of previews) preview ??= at ? await ctbPreview(read, at) : null // large one first
+  return { layers, seconds: within(seconds, 3e6), ml: tenth(within(volume, 1e4)), preview }
+}
+
+// Pixels are RGB565 with green's lowest bit marking a repeat, whose count follows in 12 bits.
+async function ctbPreview(read, at) {
+  const b = await read(at, 16)
+  if (!b) return null
+  const w = b.readUInt32LE(0), h = b.readUInt32LE(4), length = b.readUInt32LE(12)
+  if (!w || !h || w > MAX_SIDE || h > MAX_SIDE || length > w * h * 4) return null
+  const data = await read(b.readUInt32LE(8), length)
+  if (!data) return null
+  const rgb = Buffer.alloc(w * h * 3)
+  let to = 0, seen = false
+  for (let i = 0; i + 1 < length && to < rgb.length; i += 2) {
+    const v = data.readUInt16LE(i)
+    let n = 1
+    if (v & 32) { i += 2; if (i + 1 >= length) return null; n += data.readUInt16LE(i) & 0xfff }
+    if (v & ~32) seen = true
+    const r = (v >> 11) * 255 / 31, g = (v >> 6 & 31) * 255 / 31, bl = (v & 31) * 255 / 31
+    for (; n && to < rgb.length; n--) { rgb[to++] = r; rgb[to++] = g; rgb[to++] = bl }
+  }
+  return seen && to === rgb.length ? png(w, h, rgb) : null
+}
+
+// ---- either kind, told apart by content. Uploads are untrusted: read() gives null for anything outside the file.
+export async function readDetails(fh, size) {
+  const read = async (at, length) => {
+    if (at + length > size) return null
+    const b = Buffer.alloc(length)
+    return (await fh.read(b, 0, length, at)).bytesRead === length ? b : null
+  }
+  const magic = (await read(0, 4))?.readUInt32LE(0)
+  if (magic === CTB_LOCKED || CTB_PLAIN.includes(magic)) return readCtb(read)
+  const head = await read(0, HEADER_BYTES)
+  return head && readGoo(head)
+}
+
+const within = (n, max) => n > 0 && n < max ? n : null
+const tenth = n => n && Math.round(n * 10) / 10
 
 function png(w, h, rgb) {
   const chunk = (type, data) => {
