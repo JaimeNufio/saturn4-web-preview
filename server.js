@@ -177,6 +177,7 @@ function summary() {
     file: active ? path.posix.basename(p.Filename || '') || null : null,
     layer: active ? layer : 0, layers: active ? total : 0,
     percent: state === 'complete' ? 100 : printing && total ? Math.min(100, Math.round(1000 * layer / total) / 10) : 0,
+    resinMl: active ? library.get(`/local/${path.posix.basename(p.Filename || '')}`)?.ml ?? null : null,
     elapsedSeconds: active ? elapsed : 0, remainingSeconds: remaining,
     finishesAt: printing && whole ? new Date(Date.now() + remaining * 1000).toISOString() : null,
     error: PRINT_ERR[p.ErrorNumber] || null,
