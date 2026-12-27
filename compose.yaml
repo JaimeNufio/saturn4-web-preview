@@ -1,0 +1,14 @@
+services:
+  vatwatch:
+    image: ghcr.io/jaimenufio/saturn4-web-preview:latest
+    container_name: vatwatch
+    init: true
+    restart: unless-stopped
+    # Gives the camera time to close properly. Killing it early leaks a camera slot on the printer.
+    stop_grace_period: 20s
+    ports:
+      - "8484:8484"
+    environment:
+      PRINTER_IP: ${PRINTER_IP:?set PRINTER_IP in .env}
+      API_KEY: ${API_KEY:-}
+      TZ: America/New_York
