@@ -4,6 +4,6 @@ WORKDIR /app
 COPY package.json server.js ./
 COPY public ./public
 USER node
-EXPOSE 8484
-HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:${PORT:-8484}/healthz || exit 1
+EXPOSE 8485
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:${PORT:-8485}/healthz || exit 1
 CMD ["node", "server.js"]

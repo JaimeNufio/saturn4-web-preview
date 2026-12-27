@@ -16,13 +16,13 @@ A simple web page for checking on an ELEGOO Saturn 4 Ultra resin printer, from a
 You need Docker, and a fixed IP for the printer.
 
 ```bash
-git clone https://github.com/JaimeNufio/saturn4-web-preview.git
-cd saturn4-web-preview
+git clone https://github.com/JaimeNufio/vatwatch.git
+cd vatwatch
 cp .env.example .env    # set PRINTER_IP, and API_KEY if you want controls locked
 docker compose up -d
 ```
 
-Open `http://YOUR-SERVER:8484`.
+Open `http://YOUR-SERVER:8485`.
 
 Keep it on your home network or VPN. `API_KEY` protects the controls, but anyone who can reach the page can see the status and camera.
 

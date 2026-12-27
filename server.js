@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 const env = process.env
 const IP = (env.PRINTER_IP || '').trim()
-const PORT = Number(env.PORT || 8484)
+const PORT = Number(env.PORT || 8485)
 const API_KEY = env.API_KEY || ''
 const FPS = Math.min(15, Math.max(1, Number(env.CAMERA_FPS) || 5))
 const WIDTH = Math.min(1920, Math.max(160, Number(env.CAMERA_WIDTH) || 960))

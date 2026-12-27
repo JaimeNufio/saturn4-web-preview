@@ -17,10 +17,10 @@ jobs:
       - name: Build and start the image
         run: |
           docker build -t vatwatch:test .
-          docker run -d --name vw --init -p 8484:8484 -e PRINTER_IP=127.0.0.1 vatwatch:test
+          docker run -d --name vw --init -p 8485:8485 -e PRINTER_IP=127.0.0.1 vatwatch:test
           docker exec vw ffmpeg -version | head -1
-          curl -sf --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8484/healthz
-          curl -sf http://127.0.0.1:8484/ | grep -q VatWatch
+          curl -sf --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8485/healthz
+          curl -sf http://127.0.0.1:8485/ | grep -q VatWatch
           docker stop vw
       # Pull requests stop here. Only main and version tags publish.
       - if: github.event_name == 'push'
