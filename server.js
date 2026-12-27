@@ -195,7 +195,7 @@ setInterval(() => { for (const r of listeners) r.write(': keep-alive\n\n') }, 25
 // ---------------------------------------------------------------- camera: one upstream session shared by every viewer
 const note = [] // recent camera events, shown on the page and at /api/camera/debug
 function trace(msg) {
-  const last = note.slice(-6).find(e => e.msg === msg) // fold repeats instead of flooding the log
+  const last = msg.startsWith('ffmpeg: ') && note.slice(-6).find(e => e.msg === msg) // fold ffmpeg's repeats instead of flooding the log
   if (last) { last.times++; last.at = new Date().toISOString(); return }
   note.push({ at: new Date().toISOString(), msg, times: 1 })
   if (note.length > 200) note.shift()
@@ -203,43 +203,98 @@ function trace(msg) {
 }
 const START_TIMEOUT = 20000, STALL_TIMEOUT = 15000
 
-// ffmpeg often exits without sending TEARDOWN, which leaves a camera slot taken on the printer. So ffmpeg talks to this
-// local relay, and the relay owns the printer's session: however ffmpeg ends, TEARDOWN is sent and its reply awaited.
+// Sits between ffmpeg and the printer's camera for two reasons:
+// - The printer only sends video over UDP, which is awkward to receive in a container. The relay takes it on one fixed
+//   pair of ports and hands it to ffmpeg over a local TCP connection.
+// - ffmpeg often exits without sending TEARDOWN, which leaves a camera slot taken on the printer. The relay owns the
+//   session, so however ffmpeg ends, TEARDOWN is sent and its reply awaited.
+const UDP_PORT = Number(env.CAMERA_UDP_PORT) || 8486
+
+function bindUdp(port) {
+  return new Promise((res, rej) => {
+    const sock = dgram.createSocket('udp4')
+    sock.once('error', e => { try { sock.close() } catch {} rej(new HttpError(503, `camera port ${port}/udp is not available (${e.code})`)) })
+    sock.bind(port, () => { try { sock.setRecvBufferSize(4 << 20) } catch {} res(sock) })
+  })
+}
+
 async function relay(target) {
   const to = new URL(target), base = target.replace(/\/+$/, '')
-  let up = null, session = null, tail = '', goodbye = null, answered = null, closed
-  const done = new Promise(res => { closed = res })
-  const server = net.createServer(client => {
+  const rtp = await bindUdp(UDP_PORT)
+  const rtcp = await bindUdp(UDP_PORT + 1).catch(e => { rtp.close(); throw e })
+  let up = null, client = null, session = null, serverPorts = null, goodbye = null, answered = null
+  let packets = 0, strangers = 0
+  const setups = new Set()
+
+  ;[rtp, rtcp].forEach((sock, channel) => {
+    sock.on('error', () => {})
+    sock.on('message', (d, from) => {
+      if (from.address !== to.hostname) { if (!strangers++) trace(`ignored video data from ${from.address}, which is not the printer`); return }
+      if (channel === 0 && !packets++) trace('video data is arriving')
+      if (!client || client.destroyed || goodbye || client.writableLength > 4e6) return
+      const head = Buffer.from([0x24, channel, d.length >> 8, d.length & 255])
+      client.write(Buffer.concat([head, d]))
+    })
+  })
+  // Sending first opens the way back through NAT, in case the UDP ports are not published.
+  const punch = () => serverPorts?.forEach((port, i) => port && (i ? rtcp : rtp).send(Buffer.from(i ? [0x80, 0xc9, 0, 1, 0, 0, 0, 0] : [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), port, to.hostname, () => {}))
+
+  function fromPrinter(head, body) {
+    const status = head.slice(0, head.indexOf('\r\n')), cseq = head.match(/^CSeq: *(\d+)/im)?.[1]
+    if (cseq === '99999') return answered?.('printer confirmed it')
+    if (!/^RTSP\/1\.0 200/.test(status)) trace(`printer answered "${status.slice(0, 80)}"`)
+    session ??= head.match(/^Session: *([^;\r\n]+)/im)?.[1].trim() || null
+    if (setups.delete(cseq) && /^RTSP\/1\.0 200/.test(status)) {
+      const t = head.match(/^Transport: *([^\r\n]+)/im)?.[1] || ''
+      trace(`printer's video transport: ${t.slice(0, 160) || 'not given'}`)
+      const p = t.match(/server_port=(\d+)(?:-(\d+))?/i)
+      if (p) serverPorts = [Number(p[1]), Number(p[2] || Number(p[1]) + 1)]
+      head = head.replace(/^Transport:[^\r\n]*/im, 'Transport: RTP/AVP/TCP;unicast;interleaved=0-1')
+      punch()
+    }
+    if (!goodbye) client.write(Buffer.concat([Buffer.from(head, 'latin1'), body]))
+  }
+
+  const server = net.createServer(c => {
     server.close()
+    client = c
     up = net.connect({ host: to.hostname, port: Number(to.port) || 554 })
-    let buf = Buffer.alloc(0)
-    client.on('data', d => { // requests are text, mixed with binary frames that start with "$"
+    let buf = Buffer.alloc(0), back = Buffer.alloc(0)
+    client.on('data', d => { // requests are text, mixed with binary control frames that start with "$"
       buf = Buffer.concat([buf, d])
       while (buf.length) {
         if (buf[0] === 0x24) {
           if (buf.length < 4 || buf.length < 4 + buf.readUInt16BE(2)) return
           const n = 4 + buf.readUInt16BE(2)
-          if (!goodbye) up.write(buf.subarray(0, n))
+          if (serverPorts && buf[1] === 1 && !goodbye) rtcp.send(Buffer.from(buf.subarray(4, n)), serverPorts[1], to.hostname, () => {})
           buf = buf.subarray(n); continue
         }
         const end = buf.indexOf('\r\n\r\n')
         if (end < 0) return
-        const req = buf.subarray(0, end + 4).toString('latin1').replace(/^(\w+) rtsp:\/\/127\.0\.0\.1:\d+/, `$1 rtsp://${to.host}`)
+        let req = buf.subarray(0, end + 4).toString('latin1').replace(/^(\w+) rtsp:\/\/127\.0\.0\.1:\d+/, `$1 rtsp://${to.host}`)
         buf = buf.subarray(end + 4)
+        if (/^SETUP /.test(req)) {
+          setups.add(req.match(/^CSeq: *(\d+)/im)?.[1])
+          req = req.replace(/^Transport:[^\r\n]*/im, `Transport: RTP/AVP;unicast;client_port=${UDP_PORT}-${UDP_PORT + 1}`)
+        }
         if (/^TEARDOWN /.test(req)) bye(); else if (!goodbye) up.write(req, 'latin1')
       }
     })
     up.on('data', d => {
-      if (!session || goodbye) {
-        tail = (tail + d.toString('latin1')).slice(-70000)
-        session ??= tail.match(/^Session: *([^;\r\n]+)/im)?.[1] || null
-        if (goodbye && /CSeq: *99999\b/i.test(tail)) answered?.('printer confirmed it')
+      back = Buffer.concat([back, d])
+      for (;;) {
+        const end = back.indexOf('\r\n\r\n')
+        if (end < 0) return
+        const head = back.subarray(0, end + 4).toString('latin1'), len = Number(head.match(/^Content-Length: *(\d+)/im)?.[1] || 0)
+        if (back.length < end + 4 + len) return
+        const body = Buffer.from(back.subarray(end + 4, end + 4 + len))
+        back = back.subarray(end + 4 + len)
+        fromPrinter(head, body)
       }
-      if (!goodbye) client.write(d)
     })
-    for (const x of [client, up]) x.on('error', () => {})
+    for (const x of [client, up]) x.on('error', e => { if (x === up && !goodbye) trace(`printer's camera connection failed: ${e.code}`) })
     client.on('close', bye)
-    up.on('close', () => { client.destroy(); answered?.('printer closed the connection'); if (!goodbye) { trace('printer closed the camera connection'); closed() } })
+    up.on('close', () => { client.destroy(); answered?.('printer closed the connection'); if (!goodbye) trace('printer closed the camera connection'); bye() })
   })
   function bye() {
     return goodbye ??= (async () => {
@@ -248,12 +303,14 @@ async function relay(target) {
         up.write(`TEARDOWN ${base} RTSP/1.0\r\nCSeq: 99999\r\nSession: ${session}\r\nUser-Agent: VatWatch\r\n\r\n`)
         trace(`ended the camera session: ${await reply}`)
       }
+      if (serverPorts) trace(packets ? `received ${packets} video packets` : `no video data arrived; check that ${UDP_PORT}-${UDP_PORT + 1}/udp are published in compose.yaml`)
       up?.end(); up?.destroySoon()
-      server.close(); closed()
+      server.close()
+      await Promise.all([rtp, rtcp].map(x => new Promise(res => x.close(res))))
     })()
   }
   await new Promise((res, rej) => server.once('error', rej).listen(0, '127.0.0.1', res))
-  return { url: `rtsp://127.0.0.1:${server.address().port}${to.pathname}${to.search}`, bye, done }
+  return { url: `rtsp://127.0.0.1:${server.address().port}${to.pathname}${to.search}`, bye }
 }
 
 const camera = {
@@ -298,10 +355,11 @@ const camera = {
       if (!/^rtsp:\/\//i.test(url)) url = 'rtsp://' + url
       if (new URL(url).hostname !== IP) { this.release(); throw new HttpError(502, 'printer returned an unexpected camera address') }
     }
-    const link = /^rtsp:/i.test(url) ? await relay(url) : null
+    let link = null
+    if (/^rtsp:/i.test(url)) try { link = await relay(url) } catch (e) { this.release(); throw e }
     if (link) url = link.url
     this.link = link
-    const input = /^rtsp:/i.test(url) ? ['-rtsp_transport', 'tcp', '-timeout', '10000000', '-i', url] : ['-re', '-stream_loop', '-1', '-i', url]
+    const input = /^rtsp:/i.test(url) ? ['-rtsp_transport', 'tcp', '-allowed_media_types', 'video', '-reorder_queue_size', '200', '-max_delay', '500000', '-timeout', '10000000', '-i', url] : ['-re', '-stream_loop', '-1', '-i', url]
     const level = ['error', 'warning', 'info', 'verbose', 'debug'].includes(env.CAMERA_LOG) ? env.CAMERA_LOG : 'warning'
     const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', `repeat+${level}`, '-nostats', '-nostdin', ...input, '-an', '-vf', `fps=${FPS},scale=${WIDTH}:-2`, '-c:v', 'mjpeg', '-q:v', '6', '-f', 'image2pipe', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] })
     this.proc = proc; this.startedAt = Date.now(); this.frames = 0; this.frameAt = 0
@@ -322,7 +380,7 @@ const camera = {
       const quiet = Date.now() - (this.frameAt || this.startedAt)
       if (quiet > (this.frames ? STALL_TIMEOUT : START_TIMEOUT)) this.stop(this.frames ? `no picture for ${Math.round(quiet / 1000)} s` : 'the first picture never arrived')
     }, 2000)
-    proc.on('close', async (code, signal) => {
+    proc.on('close', (code, signal) => {
       clearInterval(this.watch)
       if (errs.trim()) trace('ffmpeg: ' + errs.trim().slice(0, 300))
       this.lastExit = { at: new Date().toISOString(), code, signal, frames: this.frames, ranSeconds: Math.round((Date.now() - this.startedAt) / 1000) }
@@ -330,7 +388,8 @@ const camera = {
       if (this.proc === proc) this.proc = null
       for (const v of [...this.viewers]) v.end()
       push()
-      if (!this.stopping) { await link?.bye(); this.release() } // it quit by itself, so the printer still has to be told
+      // It quit by itself, so the printer still has to be told. A new viewer waits for this too.
+      if (!this.stopping) this.stopping = (async () => { await link?.bye(); await this.release() })().finally(() => { this.stopping = null })
     })
     this.recount(); push()
   },
