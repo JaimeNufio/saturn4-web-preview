@@ -24,7 +24,13 @@ docker compose up -d
 
 Open `http://YOUR-SERVER:8485`.
 
-Keep it on your home network or VPN. `API_KEY` protects the controls, but anyone who can reach the page can see the status and camera.
+Keep it on your home network or VPN: anyone who can reach the page can see the status and camera.
+
+### API key
+
+Optional. Set `API_KEY` in `.env` to lock uploads and print controls (make one with `openssl rand -hex 24`), then run `docker compose up -d`.
+
+The page asks for the key the first time you upload or control a print. Paste the same value, and that browser remembers it. Leave `API_KEY` blank to turn this off.
 
 ## Widgets
 
