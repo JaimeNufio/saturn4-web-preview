@@ -65,7 +65,7 @@ dialog p{margin:10px 0}.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
 #prefs label{display:flex;justify-content:space-between;align-items:center;gap:14px;min-height:44px}
 #prefs select,#prefs input:not([type=checkbox]){min-height:44px;background:var(--bg);border:1px solid var(--edge);border-radius:8px;padding:0 12px}
 #prefs input[type=checkbox]{width:22px;height:22px;accent-color:var(--amber)}
-#keyrow{display:flex;gap:8px}#keyrow input{flex:1;min-width:0}#prefs p{margin:0}
+.keyrow{display:flex;gap:8px}.keyrow input{flex:1;min-width:0}#prefs p{margin:0}
 .pairs{display:grid;grid-template-columns:auto 1fr;gap:6px 14px}.pairs dd{text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;margin:0;height:200px;overflow:auto;font-size:13px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 #info .pic{width:100%;height:230px;margin-bottom:16px}#info dl{margin-top:12px}
@@ -109,7 +109,8 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 <div id="msg" role="status" popover="manual"></div>
 <dialog id="info" aria-labelledby="infot"><div id="infop"></div><h3 id="infot" style="overflow-wrap:anywhere"></h3><dl id="infod" class="pairs"></dl><div class="row" id="infob"></div></dialog>
 <dialog id="prefs" aria-labelledby="prefst"><h2 id="prefst">Settings</h2>
-<section><h3>API key</h3><form id="keyform"><div id="keyrow"><input id="keyin" type="password" aria-label="API key" autocomplete="off" spellcheck="false"><button type="button" id="keyshow">Show</button><button class="main">Save</button></div></form><p class="dim" id="keymsg" role="status"></p></section>
+<section><h3>API key</h3><form id="keyform"><div class="keyrow"><input id="keyin" type="password" aria-label="API key" autocomplete="off" spellcheck="false"><button type="button" id="keyshow">Show</button><button class="main">Save</button></div></form><p class="dim" id="keymsg" role="status"></p></section>
+<section><h3>Encrypted .ctb files</h3><form id="ctbform"><div class="keyrow"><input id="ctbin" type="password" aria-label="Key for encrypted .ctb files" autocomplete="off" spellcheck="false"><button class="main">Save</button></div></form><p class="dim" id="ctbmsg" role="status"></p></section>
 <section><h3>Display</h3><label>Theme<select id="ptheme"><option value="">Same as device</option><option value="light">Light</option><option value="dark">Dark</option></select></label><label>Temperature<select id="punit"><option value="C">Celsius</option><option value="F">Fahrenheit</option></select></label><label>Clock<select id="pclock"><option value="">Same as device</option><option value="12">12-hour</option><option value="24">24-hour</option></select></label></section>
 <section><h3>Camera</h3><label>Start live camera when the page opens<input id="pcam" type="checkbox"></label><p class="dim" id="camsum"></p><pre id="camtext" tabindex="0" aria-label="Camera log"></pre><div class="row" style="margin-top:4px"><button id="camcopy">Copy log</button><button id="camreset">Reset camera</button></div></section>
 <section><h3>Server</h3><dl id="about" class="pairs"></dl><p class="dim">Display settings are saved in this browser. Server settings are changed in the <code>.env</code> file. <a href="https://github.com/JaimeNufio/vatwatch" target="_blank" rel="noopener" style="color:inherit">Setup guide</a></p></section>
@@ -189,8 +190,10 @@ $('lapse').onclick=()=>act('/api/timelapse',{enabled:!S.timelapse});
 let keyDone=null;
 async function keyState(){const st=$('keymsg'),set=t=>st.textContent=t;try{if(!(await fetch('/api/auth').then(r=>r.json())).required)return set('Not needed: no API key is set on the server.'),true;if(!key)return set('Needed for uploads and print controls. Paste the API_KEY value from the .env file on your server.'),false;
  const r=await fetch('/api/auth/check',{method:'POST',headers:{'X-VatWatch':'1','X-Api-Key':key}});if(r.ok)return set('This key works. It is saved in this browser.'),true;return set(r.status===401?"This key doesn't match the one on the server.":'Could not check the key.'),false}catch{return set('Could not reach VatWatch.'),false}}
-function settings(){if($('prefs').open)return;$('ptheme').value=P.theme;$('punit').value=P.unit;$('pclock').value=P.clock;$('pcam').checked=P.cam;$('keyin').value=key;$('keyin').type='password';$('keyshow').textContent='Show';
+function settings(){if($('prefs').open)return;$('ctbin').value='';ctbState();$('ptheme').value=P.theme;$('punit').value=P.unit;$('pclock').value=P.clock;$('pcam').checked=P.cam;$('keyin').value=key;$('keyin').type='password';$('keyshow').textContent='Show';
  facts($('about'),[['Printer',S.model||S.printer],['Firmware',S.firmware],['Camera opens',({prints:'During prints',always:'Always','on-demand':'Only when watched'})[S.camera?.mode]]]);$('prefs').showModal();keyState();logs()}
+async function ctbState(){try{const r=await fetch('/api/settings');if(!r.ok)throw 0;$('ctbmsg').textContent=(await r.json()).ctbKey?'A key is saved on the server. Save an empty box to remove it.':'Some .ctb files need a key before their preview, resin and print time can be read. They print fine without it.'}catch{$('ctbmsg').textContent='Could not reach VatWatch.'}}
+$('ctbform').onsubmit=async e=>{e.preventDefault();try{const r=await api('/api/settings',{ctbKey:$('ctbin').value});$('ctbin').value='';$('ctbmsg').textContent=r.ctbKey?'Saved. It is used for files you upload from now on.':'Key removed.'}catch(x){$('ctbmsg').textContent=x.message}};
 function needKey(){settings();$('keyin').focus();return new Promise(r=>keyDone=r)}
 $('cog').onclick=settings;$('prefsclose').onclick=()=>$('prefs').close();$('prefs').onclose=()=>{keyDone?.(false);keyDone=null};
 $('keyshow').onclick=()=>{const h=$('keyin').type==='password';$('keyin').type=h?'text':'password';$('keyshow').textContent=h?'Hide':'Show'};

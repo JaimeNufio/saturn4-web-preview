@@ -33,6 +33,10 @@ Optional. Set `API_KEY` in `.env` to lock uploads and print controls (make one w
 
 Then open **Settings** (the cog, top right) and paste the same value. Each browser remembers it. Leave `API_KEY` blank to turn this off.
 
+### Encrypted `.ctb` files
+
+Some slicers encrypt `.ctb` files. They upload and print as usual, but VatWatch needs the format's key to show their preview, resin and print time. It doesn't come with one. If you have it, paste it in **Settings**; it is saved on the server and used for files uploaded after that.
+
 ## Widgets
 
 | Path | Use |

@@ -31,21 +31,22 @@ function readGoo(b) {
 }
 
 // ---- .ctb (little endian): a short header that points at everything else, so it is read in pieces.
-// Versions 2 to 5 share a plain header. The encrypted kind keeps the same fields in a block locked with one key that is
-// the same in every file. Layout from sc-sla-formats (Apache-2.0) and UVtools; no code is copied from either.
+// Versions 2 to 5 share a plain header. The encrypted kind keeps the same fields in a block locked with a key
+// that VatWatch doesn't ship: it is pasted into Settings. Layout from sc-sla-formats (Apache-2.0) and UVtools; no code is copied from either.
 const CTB_PLAIN = [0x12fd0086, 0x12fd0106], CTB_LOCKED = 0x12fd0107
-const CTB_KEY = Buffer.from('d05b8e3371de3d1ae54f22dddf5bfd94ab5d643a9d7ebfaf4203f310d8522aea', 'hex')
-const CTB_IV = Buffer.from('0f010a05050b060708060a0c0c0d090f', 'hex')
+export const isCtbKey = k => typeof k === 'string' && /^[0-9a-f]{64}$/i.test(k)
 const MAX_SIDE = 2048 // real previews are a few hundred pixels wide
 
-async function readCtb(read) {
+async function readCtb(read, key) {
   const head = await read(0, 48), version = head?.readUInt32LE(head.readUInt32LE(0) === CTB_LOCKED ? 16 : 4)
   if (!head || version < 2 || version > 5) return null
   let layers, seconds, volume, previews
   if (head.readUInt32LE(0) === CTB_LOCKED) {
+    if (!isCtbKey(key)) return null
     const block = head.readUInt32LE(4) >= 112 && await read(head.readUInt32LE(8), 112) // the rest of the block isn't needed
     if (!block) return null
-    const aes = crypto.createDecipheriv('aes-256-cbc', CTB_KEY, CTB_IV).setAutoPadding(false)
+    // The starting vector only affects the first 16 bytes, which hold nothing used here, so any will do.
+    const aes = crypto.createDecipheriv('aes-256-cbc', Buffer.from(key, 'hex'), Buffer.alloc(16)).setAutoPadding(false)
     const b = Buffer.concat([aes.update(block), aes.final()])
     layers = b.readUInt32LE(64); previews = [b.readUInt32LE(68), b.readUInt32LE(72)]; seconds = b.readUInt32LE(76); volume = b.readFloatLE(104)
   } else {
@@ -54,7 +55,7 @@ async function readCtb(read) {
     layers = b.readUInt32LE(68); previews = [b.readUInt32LE(60), b.readUInt32LE(72)]; seconds = b.readUInt32LE(76)
     volume = (b.readUInt32LE(84) && await read(b.readUInt32LE(84), 24))?.readFloatLE(20)
   }
-  if (!within(layers, 1e6)) return null // damaged, so nothing else in it can be trusted
+  if (!within(layers, 1e6)) return null // damaged or the wrong key, so nothing else in it can be trusted
   let preview = null
   for (const at of previews) preview ??= at ? await ctbPreview(read, at) : null // large one first
   return { layers, seconds: within(seconds, 3e6), ml: tenth(within(volume, 1e4)), preview }
@@ -82,14 +83,14 @@ async function ctbPreview(read, at) {
 }
 
 // ---- either kind, told apart by content. Uploads are untrusted: read() gives null for anything outside the file.
-export async function readDetails(fh, size) {
+export async function readDetails(fh, size, ctbKey) {
   const read = async (at, length) => {
     if (at + length > size) return null
     const b = Buffer.alloc(length)
     return (await fh.read(b, 0, length, at)).bytesRead === length ? b : null
   }
   const magic = (await read(0, 4))?.readUInt32LE(0)
-  if (magic === CTB_LOCKED || CTB_PLAIN.includes(magic)) return readCtb(read)
+  if (magic === CTB_LOCKED || CTB_PLAIN.includes(magic)) return readCtb(read, ctbKey)
   const head = await read(0, HEADER_BYTES)
   return head && readGoo(head)
 }
@@ -113,12 +114,12 @@ function png(w, h, rgb) {
 // ---- small store on disk
 export class Library {
   constructor(dir, log) {
-    this.dir = dir; this.log = log; this.files = {}; this.prints = {}; this.started = false
+    this.dir = dir; this.log = log; this.files = {}; this.prints = {}; this.started = false; this.ctbKey = ''
     fs.mkdirSync(path.join(dir, 'thumbs'), { recursive: true })
     fs.accessSync(dir, fs.constants.W_OK)
     try {
       const saved = JSON.parse(fs.readFileSync(path.join(dir, 'library.json'), 'utf8'))
-      this.files = saved.files || {}; this.prints = saved.prints || {}; this.started = !!saved.started
+      this.files = saved.files || {}; this.prints = saved.prints || {}; this.started = !!saved.started; this.ctbKey = isCtbKey(saved.ctbKey) ? saved.ctbKey : ''
     } catch (e) { if (e.code !== 'ENOENT') log('library could not be read, starting a new one:', e.message) }
   }
   save() {
@@ -127,7 +128,7 @@ export class Library {
   flush() {
     clearTimeout(this.timer); this.timer = null
     const to = path.join(this.dir, 'library.json')
-    try { fs.writeFileSync(to + '.new', JSON.stringify({ started: this.started, files: this.files, prints: this.prints })); fs.renameSync(to + '.new', to) } catch (e) { this.log('library could not be saved:', e.message) }
+    try { fs.writeFileSync(to + '.new', JSON.stringify({ started: this.started, ctbKey: this.ctbKey, files: this.files, prints: this.prints })); fs.renameSync(to + '.new', to) } catch (e) { this.log('library could not be saved:', e.message) }
   }
   thumb(key) { return path.join(this.dir, 'thumbs', crypto.createHash('sha1').update(key).digest('hex') + '.png') }
   get(file) { return Object.hasOwn(this.files, file) ? this.files[file] : null }

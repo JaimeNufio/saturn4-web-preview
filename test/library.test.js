@@ -8,16 +8,15 @@ import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 import { readDetails } from '../library.js'
 
-const KEY = Buffer.from('d05b8e3371de3d1ae54f22dddf5bfd94ab5d643a9d7ebfaf4203f310d8522aea', 'hex')
-const IV = Buffer.from('0f010a05050b060708060a0c0c0d090f', 'hex')
+const KEY = crypto.randomBytes(32), IV = crypto.randomBytes(16) // stand-ins, not the real key
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vatwatch-test-'))
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-async function details(bytes) {
+async function details(bytes, key = KEY.toString('hex')) {
   const file = path.join(dir, 'f')
   fs.writeFileSync(file, bytes)
   const fh = await fs.promises.open(file, 'r')
-  try { return await readDetails(fh, bytes.length) } finally { await fh.close() }
+  try { return await readDetails(fh, bytes.length, key) } finally { await fh.close() }
 }
 
 // 4x2 picture: red, then five blue as one run, then two green
@@ -85,6 +84,9 @@ test('impossible numbers are left blank', async () => {
   assert.deepEqual(rest, { layers: 1234, seconds: null, ml: null }); assert.ok(preview)
   b.writeUInt32LE(0xffffffff, 84)
   assert.equal((await details(b)).ml, null)
+})
+test('an encrypted file without a usable key gives nothing', async () => {
+  for (const key of ['', undefined, 'nonsense', KEY.toString('hex').slice(2)]) assert.equal(await details(locked(), key ?? null), null)
 })
 test('unknown and damaged files give nothing', async () => {
   const offset = locked(); offset.writeUInt32LE(0xffffffff, 8)
