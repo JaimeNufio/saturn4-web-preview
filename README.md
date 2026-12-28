@@ -33,6 +33,10 @@ Optional. Set `API_KEY` in `.env` to lock uploads and print controls (make one w
 
 Then open **Settings** (the cog, top right) and paste the same value. Each browser remembers it. Leave `API_KEY` blank to turn this off.
 
+### Encrypted `.ctb` files
+
+Some slicers encrypt `.ctb` files. They upload and print as usual, but VatWatch needs the format's key to show their preview, resin and print time. It doesn't come with one. If you have it, paste it in **Settings**; it is saved on the server and used for files uploaded after that.
+
 ## Widgets
 
 | Path | Use |
@@ -50,7 +54,7 @@ Requests that change something are `POST` and need an `X-VatWatch: 1` header, pl
 
 ## Good to know
 
-The printer doesn't report file sizes or dates. VatWatch reads those, plus resin, print time and a preview, from each `.goo` you upload through it, and keeps them in the `data` volume. For other files it shows what it can find in the print history.
+The printer doesn't report file sizes or dates. VatWatch reads those, plus resin, print time and a preview, from each `.goo` or `.ctb` you upload through it, and keeps them in the `data` volume. For files sent another way, or a `.ctb` it can't read, it shows what it can find in the print history.
 
 The printer allows only a couple of camera viewers, and a session that isn't closed properly stays stuck until a power-cycle. VatWatch shares one session between everyone and closes it when nobody is watching. The ELEGOO app takes a slot too while its camera is open. Stop the container with `docker stop`, not `docker kill`.
 
@@ -63,6 +67,7 @@ If the camera misbehaves, check the camera log in **Settings**, or `/api/camera/
 ```bash
 bun test/fake-printer.js                 # simulated printer
 PRINTER_IP=127.0.0.1 node server.js      # needs Node 22+
+npm test                                 # file reader tests
 ```
 
 Not affiliated with ELEGOO.

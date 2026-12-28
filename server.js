@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { Library, readGoo, HEADER_BYTES } from './library.js'
+import { Library, readDetails, isCtbKey } from './library.js'
 
 const env = process.env
 const IP = (env.PRINTER_IP || '').trim()
@@ -581,8 +581,8 @@ async function receive(req, rawName) {
   }
   let details = null
   try {
-    const fh = await fs.promises.open(tmp, 'r'), head = Buffer.alloc(HEADER_BYTES)
-    try { const { bytesRead } = await fh.read(head, 0, HEADER_BYTES, 0); details = readGoo(head.subarray(0, bytesRead)) } finally { await fh.close() }
+    const fh = await fs.promises.open(tmp, 'r')
+    try { details = await readDetails(fh, size, library.ctbKey) } finally { await fh.close() }
   } catch (e) { log('could not read file details:', e.message) }
   forward(name, tmp, size, md5.digest('hex')).then(() => {
     const { preview = null, ...rest } = details || {}
@@ -759,6 +759,7 @@ async function route(req, res) {
     }
     if (p === '/metrics') { res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' }); return res.end(metrics()) }
     if (p === '/healthz') return json(res, 200, { ok: true, printerOnline: online })
+    if (p === '/api/settings') return json(res, 200, { ctbKey: !!library.ctbKey }) // only whether it is set
     if (p === '/api/auth') return json(res, 200, { required: !!API_KEY })
   }
   if (req.method === 'POST') {
@@ -769,6 +770,12 @@ async function route(req, res) {
     if (p === '/api/upload') return json(res, 202, await receive(req, u.searchParams.get('name')))
     const b = await body(req)
     if (p === '/api/upload/check') { checkUpload(b.name, Number(b.size) || 0); return json(res, 200, { ok: true }) }
+    if (p === '/api/settings') {
+      const k = String(b.ctbKey ?? '').replace(/0x|[\s,:]/gi, '').toLowerCase()
+      if (k && !isCtbKey(k)) throw new HttpError(400, 'that is not a .ctb key: it should be 64 characters, 0-9 and a-f')
+      library.ctbKey = k; library.flush()
+      return json(res, 200, { ctbKey: !!k })
+    }
     if (p === '/api/camera/reset') { await camera.reset(); return json(res, 200, { ok: true }) }
     if (p === '/api/print') { await startPrint(b.path); return json(res, 200, { ok: true }) }
     if (p === '/api/delete') {
