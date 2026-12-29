@@ -48,6 +48,17 @@ Widgets never reach the printer: VatWatch keeps one camera session and serves ev
 
 Requests that change something are `POST` and need an `X-VatWatch: 1` header, plus `X-Api-Key` if you set one.
 
+## Bambu Lab printers
+
+A second, smaller service gives a Bambu printer the same status and camera addresses, so a dashboard can treat both printers alike. It has no page of its own and only watches. It is written for the X2D, and has only been tested against a simulated one so far.
+
+1. On the printer, turn on **LAN Only Liveview** and note the IP address and access code. LAN Only mode and Developer Mode can stay off, so Bambu Handy keeps working.
+2. In `.env`, set `COMPOSE_PROFILES=bambu`, `BAMBU_IP` and `BAMBU_ACCESS_CODE`, then run `docker compose up -d`.
+
+It answers on port 8488: `/api/status`, `/api/events`, `/api/camera/snapshot.jpg`, `/api/camera/stream` and `/api/camera/debug`. Shared status fields have the same names. Resin fields are left out, and nozzle and bed temperatures are added.
+
+Bambu printers accept very few local camera viewers, often just one. While VatWatch holds the camera, other apps on your network may not get a picture. Set `BAMBU_CAMERA_MODE=on-demand` to open it only while someone is watching.
+
 ## Good to know
 
 The printer doesn't report file sizes or dates. VatWatch reads those, plus resin, print time and a preview, from each `.goo` you upload through it, and keeps them in the `data` volume. For other files it shows what it can find in the print history.
@@ -63,6 +74,9 @@ If the camera misbehaves, check the camera log in **Settings**, or `/api/camera/
 ```bash
 bun test/fake-printer.js                 # simulated printer
 PRINTER_IP=127.0.0.1 node server.js      # needs Node 22+
+
+node test/fake-bambu.js                  # simulated Bambu X2D
+PRINTER_IP=127.0.0.1 ACCESS_CODE=12345678 node bambu.js
 ```
 
 Not affiliated with ELEGOO.

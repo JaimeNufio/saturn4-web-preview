@@ -18,5 +18,24 @@ services:
       CAMERA_LOG: ${CAMERA_LOG:-warning}
       TZ: America/New_York
 
+  # Status and camera for a Bambu Lab printer. Starts only when COMPOSE_PROFILES=bambu is in .env.
+  bambu:
+    profiles: [bambu]
+    image: ghcr.io/jaimenufio/vatwatch:latest
+    container_name: vatwatch-bambu
+    command: ["node", "bambu.js"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    ports:
+      - "8488:8488"
+    environment:
+      PORT: 8488
+      PRINTER_IP: ${BAMBU_IP:-}
+      ACCESS_CODE: ${BAMBU_ACCESS_CODE:-}
+      PRINTER_SERIAL: ${BAMBU_SERIAL:-} # only if the log asks for it
+      PRINTER_NAME: ${BAMBU_NAME:-}
+      CAMERA_MODE: ${BAMBU_CAMERA_MODE:-prints} # prints, always or on-demand
+
 volumes:
   data:
