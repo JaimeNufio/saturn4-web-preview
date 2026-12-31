@@ -40,7 +40,7 @@ Then open **Settings** (the cog, top right) and paste the same value. Each brows
 | `/api/status` | Everything as flat JSON |
 | `/api/events` | The same JSON, pushed live |
 | `/widget` | Small page to embed, `/widget?picture` adds the camera |
-| `/api/camera/snapshot.jpg` | Last saved picture, its age is in `/api/status` |
+| `/api/camera/snapshot.jpg` | Last saved picture, kept through restarts. Its age is in `/api/status` |
 | `/api/camera/stream` | Live video (MJPEG) |
 | `/metrics` | Prometheus |
 
