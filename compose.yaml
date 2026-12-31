@@ -10,7 +10,7 @@ services:
       - "8485:8485"
       - "8486-8487:8486-8487/udp" # camera video from the printer
     volumes:
-      - data:/data # file details and previews
+      - data:/data # file details, previews and the last camera picture
     environment:
       PRINTER_IP: ${PRINTER_IP:?set PRINTER_IP in .env}
       API_KEY: ${API_KEY:-}

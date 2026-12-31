@@ -399,6 +399,7 @@ const camera = {
       this.lastExit = { at: new Date().toISOString(), code, signal, frames: this.frames, ranSeconds: Math.round((Date.now() - this.startedAt) / 1000) }
       trace(`ffmpeg ended (code ${code}, signal ${signal || 'none'}) after ${this.lastExit.ranSeconds} s and ${this.frames} pictures`)
       if (this.proc === proc) this.proc = null
+      if (this.frames) saveStill()
       for (const v of [...this.viewers]) v.end()
       push()
       // It quit by itself, so the printer still has to be told. A new viewer waits for this too.
@@ -455,6 +456,18 @@ const camera = {
     }
   },
 }
+
+// The last picture is written down when the camera closes, so it is still there after a restart. The file's date is the picture's.
+const STILL = path.join(library.dir, 'last-picture.jpg')
+function saveStill() {
+  if (!camera.frame) return
+  try {
+    fs.writeFileSync(STILL + '.new', camera.frame)
+    fs.utimesSync(STILL + '.new', camera.savedAt / 1000, camera.savedAt / 1000)
+    fs.renameSync(STILL + '.new', STILL)
+  } catch (e) { log('the last picture could not be saved:', e.message) }
+}
+try { camera.savedAt = fs.statSync(STILL).mtimeMs; camera.frame = fs.readFileSync(STILL) } catch {} // none yet
 
 // Holds one steady session open so the saved picture stays fresh, instead of opening the camera again for every request.
 const keeper = {
